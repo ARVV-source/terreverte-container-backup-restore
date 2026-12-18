@@ -19,6 +19,8 @@ fi
 readonly ZSTD_LEVEL=${ZSTD_LEVEL:-1}
 readonly COMPRESSION=${COMPRESSION:-while_copying}
 readonly KEEP_LAST=${KEEP_LAST:-3}
+# Tries for each download and seconds between them (the wait is shorter in the tests)
+readonly DOWNLOAD_TRIES=3 RETRY_WAIT=${RETRY_WAIT:-15}
 if [[ ! $KEEP_LAST =~ ^[1-9][0-9]{0,2}$ ]]; then
     echo "KEEP_LAST must be a number, 1 or higher (got '$KEEP_LAST')" >&2
     exit 1
@@ -29,7 +31,7 @@ t_start=0 t_end=0
 download_pid="" download_group=""
 declare -A inventory_cache=() r_state=() r_original=() r_compressed=() r_stopped=() \
            r_download=() r_start=() r_time=()
-critical=() failed=()
+critical=() failed=() kept_on_server=() shared_notes=()
 
 exec 3>&1 4>&2
 if [[ -t 1 ]]; then
@@ -205,6 +207,17 @@ fetch() {
     esac
 }
 
+# A network cut must not waste the copy: rsync goes on from where it was, scp starts over
+fetch_with_retries() {
+    local try
+    for (( try = 1; ; try++ )); do
+        if fetch "$1" "$2"; then return 0; fi
+        if [[ $method == local ]] || (( try >= DOWNLOAD_TRIES )); then return 1; fi
+        warn "${1##*/}: the download was cut (try $try of $DOWNLOAD_TRIES); trying again in ${RETRY_WAIT}s"
+        sleep "$RETRY_WAIT"
+    done
+}
+
 inventory() {
     local group=$1
     local inventory b key value
@@ -276,6 +289,29 @@ EOF
             *) binds_to_copy+=("$b") ;;
         esac
     done
+}
+
+# Finds out if the data of the loaded service can be changed, while it is being copied, by a
+# container of another service that is running. Leaves one line for each case in shared_notes.
+find_shared() {
+    local group=$1 other cont kind what mine
+    local -A seen=()
+    while IFS='|' read -r other cont kind what; do
+        if [[ -z $what || $other == "$group" ]]; then continue; fi
+        if [[ $kind == volume ]]; then
+            for mine in "${volumes[@]}"; do
+                if [[ $mine == "$what" ]]; then seen["$mine is also in use by $cont"]=1; fi
+            done
+        else
+            # The same folder, one inside it or one that contains it
+            for mine in "${binds_to_copy[@]}" ${dir:+"$dir"}; do
+                if [[ $mine/ == "${what%/}"/* || $what/ == "$mine"/* ]]; then
+                    seen["$mine is also in use by $cont"]=1
+                fi
+            done
+        fi
+    done <<< "$writable_mounts"
+    for mine in "${!seen[@]}"; do shared_notes+=("$group: $mine"); done
 }
 
 log_inventory() {
@@ -382,7 +418,7 @@ download() {
         message 3 "$c_dim" "↓" "$group: downloading $(hsize "$size") in the background ($method)"
     fi
 
-    if ! fetch "$remote_tmp/$group" "$folder/"; then
+    if ! fetch_with_retries "$remote_tmp/$group" "$folder/"; then
         error "$group: the download failed"
         return 1
     fi
@@ -427,6 +463,7 @@ wait_download() {
     if (( rc != 0 )); then
         r_state[$g]="download failed"
         failed+=("$g")
+        if [[ $method != local ]]; then kept_on_server+=("$g"); fi
     elif [[ " ${critical[*]} " == *" $g "* ]]; then
         r_state[$g]="saved, but LEFT STOPPED"
     else
@@ -495,6 +532,8 @@ write_header() {
     raw "Transfer:            $method"
     raw "Services:            ${chosen[*]}"
     raw "Restart at the end:  ${restart_at_end[*]:-none}"
+    local note
+    for note in "${shared_notes[@]}"; do raw "Shared data:         $note"; done
 }
 
 show_summary() {
@@ -616,6 +655,23 @@ offer_delete_old() {
 
 clean_remote() {
     [[ -n $remote_tmp ]] || return 0
+    local g keep=""
+    if (( ${#kept_on_server[@]} > 0 )); then
+        # The service was already stopped to make these copies: they stay until they are fetched
+        for g in "${kept_on_server[@]}"; do
+            keep+=" ! -name $(printf '%q' "$g")"
+            warn "$g: its copy is still on the server, in $remote_tmp/$g"
+        done
+        info "To fetch it by hand (and check it there with: sha256sum -c SHA256SUMS):"
+        for g in "${kept_on_server[@]}"; do
+            info "  rsync -rt --partial -e 'ssh -p $port' $dest:$remote_tmp/$g $(printf '%q' "$folder")/"
+        done
+        info "Then delete it on the server: it takes up space and is not encrypted"
+        info "  ssh -p $port $dest rm -rf -- $remote_tmp"
+        on_server "find $(printf '%q' "$remote_tmp") -mindepth 1 -maxdepth 1$keep -exec rm -rf -- {} +" \
+            || warn "Could not delete the rest of $remote_tmp on the server"
+        return 0
+    fi
     on_server "rm -rf -- $(printf '%q' "$remote_tmp")" \
         || warn "Could not delete $remote_tmp on the server; delete it by hand"
 }
@@ -698,13 +754,23 @@ main() {
         fi
     }
 
+    # If this runs inside a systemd job (a timer, a CI runner), systemd kills everything
+    # left in the job's cgroup when it ends, and the containers started here would be in it:
+    # they go in a scope of their own. Without a systemd user session they start the usual way.
+    own_scope=()
+    if systemd-run --user --scope --quiet --collect -- true &> /dev/null; then
+        own_scope=(systemd-run --user --scope --quiet --collect --)
+    fi
+
     # Whatever is started here must not inherit the lock or the ssh channels
     # (5, 6, 9): it would keep them open for as long as the container lives.
     control() {
+        local -a wrap=()
+        if [[ $1 != stop ]]; then wrap=("${own_scope[@]}"); fi
         case $type in
-            compose) (cd -- "$dir" && podman-compose "${compose_args[@]}" "$1") ;;
+            compose) (cd -- "$dir" && "${wrap[@]}" podman-compose "${compose_args[@]}" "$1") ;;
             quadlet) systemctl --user "$1" "$unit" ;;
-            standalone)  podman "$1" "$group" ;;
+            standalone)  "${wrap[@]}" podman "$1" "$group" ;;
             *)       echo "unknown service type '$type'"; return 1 ;;
         esac 5>&- 6>&- 9>&- 2>&1 | sed -u $'s/^/@@DET\t/' >&2
     }
@@ -1037,7 +1103,9 @@ if [[ $use_ssh == yes ]]; then
     # shellcheck disable=SC2054
     ssh_opts=(-o Port="$port" -o LogLevel=ERROR
               -o Ciphers=^aes128-gcm@openssh.com,chacha20-poly1305@openssh.com
-              -o ControlMaster=auto -o "ControlPath=$ctl_dir/%C" -o ControlPersist=10m)
+              -o ControlMaster=auto -o "ControlPath=$ctl_dir/%C" -o ControlPersist=10m
+              # A dead connection is noticed after 5 minutes instead of hanging forever
+              -o ServerAliveInterval=30 -o ServerAliveCountMax=10)
 
     if ! ssh "${ssh_opts[@]}" "$dest" true; then
         echo "Connection failed" >&2
@@ -1110,6 +1178,15 @@ fi
 
 echo
 echo "Checking services..."
+# What the running containers can write to: "service|container|type|volume or path"
+writable_mounts=$(on_server bash -s <<'EOF'
+set -euo pipefail
+names=$(podman ps --format '{{.Names}}')
+[[ -n $names ]] || exit 0
+mapfile -t list <<< "$names"
+podman inspect "${list[@]}" --format '{{$n := .Name}}{{$g := index .Config.Labels "com.docker.compose.project"}}{{range .Mounts}}{{if .RW}}{{or $g $n}}|{{$n}}|{{.Type}}|{{if eq .Type "volume"}}{{.Name}}{{else}}{{.Source}}{{end}}{{println}}{{end}}{{end}}'
+EOF
+) || echo "Could not check if other services use the same data" >&2
 for group in "${chosen[@]}"; do
     if ! inventory "$group"; then
         echo "Could not check $group on $dest" >&2
@@ -1120,7 +1197,14 @@ for group in "${chosen[@]}"; do
     for v in "${volumes[@]}"; do printf '    volume:   %s\n' "$v"; done
     for b in "${binds_to_copy[@]}"; do printf '    bind:     %s\n' "$b"; done
     for o in "${skipped[@]}"; do printf '    %sskipped:  %s%s\n' "$c_dim" "$o" "$c_end"; done
+    find_shared "$group"
 done
+
+if (( ${#shared_notes[@]} > 0 )); then
+    printf '\n%sCareful: other services that keep running can change this data while it is copied:%s\n' "$c_yellow" "$c_end"
+    printf '  %s\n' "${shared_notes[@]}"
+    echo "If they write to it, stop them before going on or that copy may be inconsistent."
+fi
 
 echo
 echo "They will be stopped one at a time while they are copied: ${chosen[*]}"

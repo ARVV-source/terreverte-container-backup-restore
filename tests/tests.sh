@@ -1145,6 +1145,128 @@ does_not_copy_if_stuck_stopping() {
     fi
 }
 
+# ---------- Backups from a systemd job, failed downloads and shared data ----------
+
+# Answers for VolumeBackup.sh to back up rtest. $1 = the ones about the server
+backup_answers() {
+    local n
+    n=$(podman ps -a --format '{{or (index .Labels "com.docker.compose.project") .Names}} {{.Names}}' \
+        | sort | awk '!seen[$1]++ { print $1 }' | grep -nx rtest | cut -d: -f1)
+    printf '%s\n%s\n\n%s\ny\n' "$1" "$n" "$BACKUPS"
+}
+
+# systemd kills whatever a job leaves in its cgroup when it ends: the service the backup
+# started again has to survive that
+service_survives_systemd_job() {
+    if ! systemd-run --user --scope --quiet true 2> /dev/null; then
+        echo "Skipped: there is no systemd user session here"
+        return 0
+    fi
+    prepare_service
+    backup_answers n > "$TMP/answers"
+    systemd-run --user --wait --pipe --quiet --collect -p Type=oneshot \
+        "$BACKUP" < "$TMP/answers" > "$TMP/backup.out" 2>&1
+    cat -- "$TMP/backup.out"
+    contains "Started again" "$(< "$TMP/backup.out")"
+    sleep 3
+    assert_equal running "$(state)" "still running after the job ends"
+}
+
+# Without a systemd user session (or with one that does not answer) it starts the usual way
+starts_without_systemd_run() {
+    local real
+    prepare_service
+    real=$(command -v systemd-run || echo false)
+    mkdir -p "$TMP/bin"
+    # Only the calls of the script fail: Podman uses it too, for its network
+    cat > "$TMP/bin/systemd-run" <<EOF
+#!/usr/bin/env bash
+case " \$* " in *" -- true "*|*" -- podman"*) exit 1 ;; esac
+exec "$real" "\$@"
+EOF
+    chmod +x "$TMP/bin/systemd-run"
+    PATH=$TMP/bin:$PATH backup_service
+    cat -- "$TMP/backup.out"
+    contains "Started again" "$(< "$TMP/backup.out")"
+    assert_equal running "$(state)" "running"
+}
+
+# Fake rsync: fails the first $1 times it is used to download; then it calls the real one
+failing_rsync() {
+    local real
+    real=$(command -v rsync)
+    mkdir -p "$TMP/bin"
+    cat > "$TMP/bin/rsync" <<EOF
+#!/usr/bin/env bash
+if [[ \$1 != --server ]]; then
+    echo x >> "$TMP/tries"
+    if (( \$(wc -l < "$TMP/tries") <= $1 )); then exit 12; fi
+fi
+exec "$real" "\$@"
+EOF
+    chmod +x "$TMP/bin/rsync"
+}
+
+download_is_retried() {
+    local output
+    prepare_service
+    fake_ssh
+    failing_rsync 2
+    output=$(backup_answers $'y\n'"$USER"$'@localhost\n' | RETRY_WAIT=0 "$BACKUP" 2>&1)
+    echo "$output"
+    contains "saved and verified" "$output"
+    assert_equal 3 "$(wc -l < "$TMP/tries")" "it worked on the third try"
+    assert_equal running "$(state)" "running"
+}
+
+# The service was already stopped to make that copy: it must not be thrown away
+failed_download_keeps_the_copy() {
+    local output copy
+    prepare_service
+    fake_ssh
+    failing_rsync 99
+    output=$(backup_answers $'y\n'"$USER"$'@localhost\n' | RETRY_WAIT=0 "$BACKUP" 2>&1 || true)
+    echo "$output"
+    assert_equal 3 "$(wc -l < "$TMP/tries")" "it gives up after three tries"
+    copy=$(grep -oE '/(var/)?tmp/\.backup_[A-Za-z0-9]{8}/rtest' <<< "$output" | tail -n 1)
+    [[ -n $copy ]]
+    [[ -f $copy/MANIFEST.tsv ]]
+    (cd -- "$copy" && sha256sum -c --quiet SHA256SUMS)
+    rm -rf -- "${copy%/rtest}"
+    contains "download failed" "$output"
+}
+
+warns_about_shared_data() {
+    local output
+    prepare_service
+    podman run -d --name rtest_extra -v rtest_data:/shared docker.io/library/nginx:alpine sleep 600 > /dev/null
+    backup_service
+    output=$(< "$TMP/backup.out")
+    echo "$output"
+    contains "rtest_data is also in use by rtest_extra" "$output"
+    contains "rtest_data is also in use by rtest_extra" "$(< "$LAST_BACKUP/backup.log")"
+
+    # Parent folder of the bind, mounted by another service
+    podman rm -f -t 0 rtest_extra > /dev/null
+    podman run -d --name rtest_extra --security-opt label=disable -v "$TMP:/shared" docker.io/library/nginx:alpine sleep 600 > /dev/null
+    rm -rf -- "$BACKUPS"
+    backup_service
+    contains "$BIND is also in use by rtest_extra" "$(< "$TMP/backup.out")"
+}
+
+# Read only cannot change the data, and a stopped container neither
+no_warning_if_it_cannot_write() {
+    prepare_service
+    podman run -d --name rtest_extra -v rtest_data:/shared:ro docker.io/library/nginx:alpine sleep 600 > /dev/null
+    backup_service
+    if [[ $(< "$TMP/backup.out") == *"also in use"* ]]; then echo "FAILED: warned about a read-only mount"; exit 1; fi
+    podman rm -f -t 0 rtest_extra > /dev/null
+    podman create --name rtest_extra -v rtest_data:/shared docker.io/library/nginx:alpine > /dev/null
+    rm -rf -- "$BACKUPS"
+    backup_service
+    if [[ $(< "$TMP/backup.out") == *"also in use"* ]]; then echo "FAILED: warned about a stopped container"; exit 1; fi
+}
+
 clean() {
     [[ -n ${KEEP:-} ]] && { echo "Outputs in $TMP"; return; }
     rm -rf -- "$TMP"
@@ -1207,6 +1329,12 @@ run_test warns_if_not_up_after_restart warns_if_not_up_after_restart
 run_test does_not_copy_if_stuck_stopping does_not_copy_if_stuck_stopping
 run_test restore_warns_if_a_container_does_not_start restore_warns_if_a_container_does_not_start
 run_test does_not_restore_if_stuck_stopping does_not_restore_if_stuck_stopping
+run_test service_survives_systemd_job service_survives_systemd_job
+run_test starts_without_systemd_run starts_without_systemd_run
+run_test download_is_retried download_is_retried
+run_test failed_download_keeps_the_copy failed_download_keeps_the_copy
+run_test warns_about_shared_data warns_about_shared_data
+run_test no_warning_if_it_cannot_write no_warning_if_it_cannot_write
 
 echo
 printf '%d passed, %d failed\n' "$passes" "$failures"

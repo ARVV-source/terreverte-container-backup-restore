@@ -61,12 +61,23 @@ How it works:
 - After starting a service it checks every container that was running before. If one
   did not come back, it says so in red and lists it again at the end.
 - Over SSH, each service is downloaded in the background while the next one is copied,
-  and verified with SHA-256 on arrival.
+  and verified with SHA-256 on arrival. A download that is cut is tried up to 3 times
+  (with `rsync` it goes on from where it was). If it still fails, the copy stays on the
+  server and the script prints how to fetch it and how to delete it.
+- If a running container of another service can write to the same volume or folder, it
+  says so before starting: that data could change while it is copied.
+- Compose and standalone containers are started in a systemd scope of their own when
+  there is a user session, so they keep running if the script is launched from a systemd
+  job or a CI runner.
 - Files are read with `podman unshare`, so files owned by the container users
   (databases, for example) are copied with their original owners.
 
 At the end it offers to delete old backups: each service keeps its newest backups
 (3 by default). Nothing is deleted unless you type `delete`.
+
+**Backups hold secrets and are not encrypted.** `config/` includes the `.env` files and
+`CONTAINERS.json` the environment variables of the containers. Keep them on a disk only
+you can read; permissions are lost on exFAT or FAT drives.
 
 ### Options
 
