@@ -254,7 +254,7 @@ services:
     environment:
       - RT=original
     # If /data/a.txt says "broken", it crashes on startup (like a damaged database)
-    command: ["sh", "-c", "grep -qx broken /data/a.txt 2>/dev/null && exit 1; trap exit TERM; while :; do sleep 1; done"]
+    command: ["sh", "-c", "grep -qx broken /data/a.txt 2>/dev/null && exit 1; trap exit TERM QUIT; while :; do sleep 1; done"]
     volumes:
       - data:/data
       - $BIND:/bind
@@ -747,7 +747,7 @@ restores_into_empty_folder() {
 put_foreign() {
     (cd -- "$COMPOSE_DIR" && podman-compose -p rtest down) > /dev/null 2>&1
     podman run -d --name rtest_app -v rtest_data:/data docker.io/library/nginx:alpine \
-        sh -c 'trap exit TERM; while :; do sleep 1; done' > /dev/null
+        sh -c 'trap exit TERM QUIT; while :; do sleep 1; done' > /dev/null
     podman exec rtest_app sh -c 'echo other > /data/a.txt'
 }
 project() { podman inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' rtest_app; }
@@ -1033,7 +1033,7 @@ does_not_delete_without_confirming() {
 # rtest with a second container, rtest_extra
 prepare_two_containers() {
     prepare_service
-    sed -i '/^volumes:/i\  extra:\n    image: docker.io/library/nginx:alpine\n    container_name: rtest_extra\n    command: ["sh", "-c", "trap exit TERM; while :; do sleep 1; done"]' \
+    sed -i '/^volumes:/i\  extra:\n    image: docker.io/library/nginx:alpine\n    container_name: rtest_extra\n    command: ["sh", "-c", "trap exit TERM QUIT; while :; do sleep 1; done"]' \
         "$COMPOSE_DIR/$COMPOSE_FILE"
     (cd -- "$COMPOSE_DIR" && podman-compose -p rtest -f "$COMPOSE_FILE" up -d) > /dev/null 2>&1
     assert_equal running "$(podman inspect -f '{{.State.Status}}' rtest_extra)" "it starts with both running"
