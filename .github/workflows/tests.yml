@@ -1,0 +1,33 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check the scripts with shellcheck
+        run: shellcheck VolumeBackup.sh VolumeRestore.sh tests/tests.sh
+
+      - name: Prepare rootless Podman
+        run: |
+          pipx install podman-compose==1.5.0
+          # A systemd user session, so the tests that need one are not skipped
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          podman --version
+          podman pull --quiet docker.io/library/nginx:alpine
+
+      - name: Run the tests
+        run: |
+          systemd-run --user --scope --quiet true
+          bash tests/tests.sh

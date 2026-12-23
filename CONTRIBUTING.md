@@ -32,3 +32,5 @@ bash tests/tests.sh
 
 The tests need rootless Podman. Some of them create and remove a throwaway service called
 `rtest`. To run only some tests: `bash tests/tests.sh name1 name2`.
+
+GitHub runs both checks on every push and pull request.
