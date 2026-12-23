@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Tests for VolumeBackup.sh and VolumeRestore.sh. Usage: bash tests/tests.sh [test ...]
+# Tests for cbr and its shortcuts VolumeBackup.sh and VolumeRestore.sh. Usage: bash tests/tests.sh [test ...]
 # The end-to-end tests create and remove a throwaway service called "rtest".
 # The tests use the global variables of the script they load
 # shellcheck source-path=SCRIPTDIR/.. disable=SC2034,SC2154,SC2030,SC2031
 set -uo pipefail
 
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+CBR=$root/cbr
 RESTORE=$root/VolumeRestore.sh
 BACKUP=$root/VolumeBackup.sh
 TMP=$(mktemp -d)
@@ -51,8 +52,8 @@ assert_fails() {
 }
 
 load() {
-    # shellcheck source=VolumeRestore.sh
-    source "$RESTORE"
+    # shellcheck source=cbr
+    source "$CBR"
 }
 
 # ---------- Tests ----------
@@ -517,7 +518,7 @@ PY
 # C1: with stderr captured for the log, the questions still have to be visible
 prompt_visible_with_log() {
     local output
-    output=$(in_terminal "source $(printf '%q' "$RESTORE"); log=$TMP/l; exec 2> >(capture_stderr); ask r 'VISIBLE QUESTION: '; echo \"r=\$r\"" $'x\n')
+    output=$(in_terminal "source $(printf '%q' "$CBR"); log=$TMP/l; exec 2> >(capture_stderr); ask r 'VISIBLE QUESTION: '; echo \"r=\$r\"" $'x\n')
     echo "$output"
     contains "VISIBLE QUESTION:" "$output"
     contains "r=x" "$output"
@@ -1387,13 +1388,163 @@ unattended_stops_on_shared_data() {
     assert_equal 0 "$rc" "with --allow-shared it does"
 }
 
+# ---------- cbr: one command ----------
+
+# Runs cbr with nobody to answer: leaves the output in $output and the code in $rc
+cbr() {
+    rc=0
+    output=$("$CBR" "$@" 2>&1 < /dev/null) || rc=$?
+    echo "$output"
+}
+
+help_and_bad_commands() {
+    local output rc c
+    cbr --help
+    assert_equal 0 "$rc" "--help"
+    for c in backup restore list verify prune; do contains "cbr $c" "$output"; done
+    cbr
+    assert_equal 0 "$rc" "without a command it shows the help"
+    contains "cbr backup" "$output"
+    for c in backup restore list verify prune; do
+        cbr "$c" --help
+        assert_equal 0 "$rc" "$c --help"
+        contains "Usage: cbr $c" "$output"
+    done
+    cbr nothing
+    assert_equal 2 "$rc" "unknown command"
+    cbr list --keep 3 "$TMP"
+    assert_equal 2 "$rc" "option of another command"
+}
+
+# The old names keep working for whoever has them in a timer
+old_names_still_work() {
+    local output
+    output=$("$BACKUP" --help)
+    contains "Usage: cbr backup" "$output"
+    output=$("$RESTORE" --help)
+    contains "Usage: cbr restore" "$output"
+    mkdir "$TMP/alone"
+    cp -- "$BACKUP" "$TMP/alone/"
+    if output=$("$TMP/alone/VolumeBackup.sh" --help 2>&1); then echo "FAILED: it said OK without cbr"; exit 1; fi
+    contains "cbr" "$output"
+}
+
+list_shows_the_backups() {
+    local output rc
+    fake_backup "$TMP/b/backup_2026-10-01_1000/app"
+    fake_backup "$TMP/b/backup_2026-10-02_1130/app"
+    fake_backup "$TMP/b/backup_2026-10-02_1130/web"
+    mkdir -p "$TMP/b/backup_2026-10-03_0900/half" "$TMP/b/other"
+    cbr list "$TMP/b"
+    assert_equal 0 "$rc" "exit code"
+    contains "2026-10-02 11:30" "$output"
+    contains "app, web" "$output"
+    contains "no complete services" "$output"
+    assert_equal "2026-10-03 2026-10-02 2026-10-01" \
+        "$(grep -oE '2026-10-0[0-9] ' <<< "$output" | xargs)" "the newest first"
+    mkdir "$TMP/empty"
+    cbr list "$TMP/empty"
+    assert_equal 1 "$rc" "folder without backups"
+    cbr list
+    assert_equal 2 "$rc" "without a folder"
+}
+
+verify_finds_the_damaged_one() {
+    local output rc
+    fake_backup "$TMP/b/backup_2026-10-01_1000/app"
+    fake_backup "$TMP/b/backup_2026-10-02_1000/app"
+    fake_backup "$TMP/b/backup_2026-10-02_1000/web"
+    cbr verify "$TMP/b"
+    assert_equal 0 "$rc" "all fine"
+    printf x >> "$TMP/b/backup_2026-10-02_1000/web/volumes/app_db.tar.zst"
+    cbr verify "$TMP/b"
+    assert_equal 1 "$rc" "one is damaged"
+    contains "backup_2026-10-02_1000/web" "$(grep -i 'damaged' <<< "$output")"
+    contains "1 of 3" "$output"
+    cbr verify "$TMP/b/backup_2026-10-01_1000"
+    assert_equal 0 "$rc" "only one backup"
+    cbr verify "$TMP/b/backup_2026-10-02_1000/web"
+    assert_equal 1 "$rc" "only one service"
+}
+
+# A service folder that was left halfway cannot be restored: it is not fine
+verify_flags_incomplete() {
+    local output rc
+    fake_backup "$TMP/b/backup_2026-10-01_1000/app"
+    fake_backup "$TMP/b/backup_2026-10-01_1000/web"
+    rm -- "$TMP/b/backup_2026-10-01_1000/web/MANIFEST.tsv"
+    cbr verify "$TMP/b"
+    assert_equal 1 "$rc" "exit code"
+    contains "web" "$output"
+}
+
+prune_deletes_only_old_ones() {
+    local output rc d
+    BACKUPS=$TMP/b
+    for d in 1 2 3 4; do backup_from_days_ago "$d" 0900 x > /dev/null; done
+    # Another backup may be writing this one right now
+    mkdir -p "$BACKUPS/backup_$(date +%F_%H%M)/y"
+    cbr prune "$BACKUPS" --yes
+    assert_equal 2 "$rc" "--yes needs --keep"
+    cbr prune "$BACKUPS" --keep 0 --yes
+    assert_equal 2 "$rc" "it never deletes all of them"
+    cbr prune "$BACKUPS" --keep 2
+    assert_equal 5 "$(compgen -G "$BACKUPS/backup_*" | wc -l)" "nobody typed delete"
+    cbr prune "$BACKUPS" --keep 2 --yes
+    assert_equal 0 "$rc" "exit code"
+    for d in 1 2; do [[ -d $BACKUPS/backup_$(date -d "-$d days" +%F)_0900 ]]; done
+    assert_equal 3 "$(compgen -G "$BACKUPS/backup_*" | wc -l)" "the 2 newest and the one in progress stay"
+    cbr prune "$BACKUPS" --keep 2 --yes
+    assert_equal 0 "$rc" "nothing left to delete"
+}
+
+prune_asks_first() {
+    local output d
+    BACKUPS=$TMP/b
+    for d in 1 2 3 4; do backup_from_days_ago "$d" 0900 x > /dev/null; done
+    output=$(echo delete | "$CBR" prune "$BACKUPS" 2>&1)
+    echo "$output"
+    assert_equal 3 "$(compgen -G "$BACKUPS/backup_*" | wc -l)" "keeps 3 by default"
+}
+
+services_can_go_without_option() {
+    local output rc
+    prepare_service
+    cbr backup rtest --local --to "$BACKUPS" --yes
+    assert_equal 0 "$rc" "exit code"
+    compgen -G "$BACKUPS/backup_*/rtest/MANIFEST.tsv"
+    cbr verify "$BACKUPS"
+    assert_equal 0 "$rc" "a real backup is fine"
+}
+
+restore_with_options() {
+    local output
+    prepare_service
+    backup_service
+    podman exec rtest_app sh -c 'echo changed > /data/a.txt'
+    output=$(printf '\nrestore\n' | "$CBR" restore rtest --local --from "$LAST_BACKUP" --dry-run 2>&1)
+    echo "$output"
+    contains "nothing was touched" "$output"
+    assert_equal changed "$(volume_data)" "--dry-run changes nothing"
+    output=$(printf '\nrestore\n' | "$CBR" restore rtest --local --from "$LAST_BACKUP" 2>&1)
+    echo "$output"
+    assert_equal original "$(volume_data)" "restored"
+}
+
+# Restoring overwrites: someone always has to confirm it
+restore_has_no_yes() {
+    local output rc
+    cbr restore x --local --from "$TMP" --yes
+    assert_equal 2 "$rc" "exit code"
+}
+
 clean() {
     [[ -n ${KEEP:-} ]] && { echo "Outputs in $TMP"; return; }
     rm -rf -- "$TMP"
 }
 trap clean EXIT
 
-echo "Tests for VolumeBackup.sh and VolumeRestore.sh"
+echo "Tests for cbr"
 run_test choose_numbers choose_numbers
 run_test valid_manifest valid_manifest
 run_test manifest_rejects_dot_dot manifest_rejects_dot_dot
@@ -1464,6 +1615,16 @@ run_test options_skip_their_question options_skip_their_question
 run_test all_picks_every_service all_picks_every_service
 run_test unattended_never_deletes unattended_never_deletes
 run_test unattended_stops_on_shared_data unattended_stops_on_shared_data
+run_test help_and_bad_commands help_and_bad_commands
+run_test old_names_still_work old_names_still_work
+run_test list_shows_the_backups list_shows_the_backups
+run_test verify_finds_the_damaged_one verify_finds_the_damaged_one
+run_test verify_flags_incomplete verify_flags_incomplete
+run_test prune_deletes_only_old_ones prune_deletes_only_old_ones
+run_test prune_asks_first prune_asks_first
+run_test services_can_go_without_option services_can_go_without_option
+run_test restore_with_options restore_with_options
+run_test restore_has_no_yes restore_has_no_yes
 
 echo
 printf '%d passed, %d failed\n' "$passes" "$failures"

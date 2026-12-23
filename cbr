@@ -1,0 +1,3384 @@
+#!/usr/bin/env bash
+# cbr (container backup and restore): backs up and restores rootless Podman services
+# (compose, Quadlet or standalone containers), on this machine or on a server over SSH.
+# Run "cbr --help" to see the commands.
+set -euo pipefail
+umask 077
+
+# ---------- Help ----------
+
+usage() {
+    case ${1:-} in
+        backup) cat <<'EOF'
+Usage: cbr backup [SERVICE...] [options]
+
+Backs up the config and the data of each service. What is given as an option is not asked.
+
+  SERVICE                 back up this service (same as --service)
+  --local                 the containers are on this machine
+  --host user@server      the containers are on that server (over SSH)
+  --port 22               SSH port
+  --all                   back up every service
+  --service NAME          back up this service (can be repeated)
+  --restart NAME          restart this service when done (can be repeated)
+  --to FOLDER             folder to store the backups in
+  --yes                   ask nothing, for cron and systemd timers. It needs --local or
+                          --host, the services or --all, and --to. Never deletes backups
+  --allow-shared          with --yes, go on even if another running service can change the
+                          data while it is copied
+
+Settings, as environment variables:
+  ZSTD_LEVEL=1..19            compression level (1 = fastest)
+  COMPRESSION=while_copying   compress while copying (less disk, one pass less)
+  COMPRESSION=afterwards      copy uncompressed and compress once the service is back up
+                              (better if the server has a slow CPU)
+  KEEP_LAST=3                 backups kept for each service; at the end it asks about the
+                              older ones (never deletes on its own)
+EOF
+            ;;
+        restore) cat <<'EOF'
+Usage: cbr restore [SERVICE...] [options]
+
+Puts a backup back. What is given as an option is not asked, but it always shows what it
+will replace and waits for someone to type "restore". What was there before is not deleted:
+it is renamed to <path>.before_restore_<date> (or, if the parent folder belongs to root, its
+content is kept in ~/.before_restore/<date><path>).
+
+  SERVICE                 restore this service (same as --service)
+  --local                 restore on this machine
+  --host user@server      restore on that server (over SSH)
+  --port 22               SSH port
+  --all                   restore every service of the backup
+  --service NAME          restore this service (can be repeated)
+  --from FOLDER           the backup, or the folder that holds several
+  --dry-run               check everything and say what it would do, without touching anything
+                          (DRY_RUN=yes does the same)
+EOF
+            ;;
+        list) cat <<'EOF'
+Usage: cbr list FOLDER
+
+Shows the backups in that folder, the newest first: date, size and services.
+EOF
+            ;;
+        verify) cat <<'EOF'
+Usage: cbr verify FOLDER
+
+Checks that every file is there and has not changed (SHA-256). It only reads. FOLDER can be
+the one that holds the backups, one backup or one service of it.
+The exit code is 1 if something is damaged or incomplete.
+EOF
+            ;;
+        prune) cat <<'EOF'
+Usage: cbr prune FOLDER [options]
+
+Deletes old backups. Each service keeps its newest ones, however old they are. It shows
+the list and waits for someone to type "delete".
+
+  --keep 3                backups kept for each service (3 by default)
+  --yes                   delete without asking, for timers. It needs --keep
+EOF
+            ;;
+        *) cat <<'EOF'
+Usage: cbr COMMAND [options]
+
+Backs up and restores rootless Podman services, on this machine or on a server over SSH.
+
+  cbr backup      back up services
+  cbr restore     put a backup back
+  cbr list        show the backups in a folder
+  cbr verify      check that the backups are not damaged
+  cbr prune       delete old backups
+
+"cbr COMMAND --help" shows the options of each one.
+EOF
+            ;;
+    esac
+}
+
+# ---------- State ----------
+
+DRY_RUN=${DRY_RUN:-no}
+
+# Options
+command="" use_ssh=no dest="" port="" path="" all=no yes=no allow_shared=no keep_last=""
+asked_services=() asked_restart=()
+
+# Shared by backup and restore
+log="" ctl_dir="" remote_tmp="" capture_pid="" finished=no method=local
+t_start=0 t_end=0 remote_output=""
+ssh_opts=() services=() result=() critical=() failed=()
+declare -gA r_state=() r_stopped=() r_time=()
+
+# Backup
+state_dir="" download_pid="" download_group=""
+declare -gA inventory_cache=() r_original=() r_compressed=() r_download=() r_start=() containers=()
+kept_on_server=() shared_notes=() old_backups=() all_backups=()
+declare -gA complete_services=()
+
+# Restore
+backup_dir="" srv_home="" srv_user="" cancelled=no
+m_file=() m_type=() m_origin=() m_restore=() m_bytes=()
+s_type="" s_dir="" s_unit="" s_members="" s_compose_f="" s_image="" s_names=""
+restorable=() pending=()
+declare -gA svc_type=() svc_dir=() svc_unit=() svc_items=() svc_parts=() svc_bytes=() \
+           svc_files=() svc_stamp=() svc_running=() svc_exists=() remaps=() \
+           svc_compose_f=() svc_image=() svc_names=() svc_set_aside=()
+declare -gA r_before=() r_started=() perm_create=() perm_chown=() perm_set_aside=()
+
+exec 3>&1 4>&2
+if [[ -t 1 ]]; then
+    tty=yes
+    cols=$(tput cols 2>/dev/null || echo 80)
+    c_green=$'\e[32m' c_red=$'\e[31m' c_yellow=$'\e[33m' c_dim=$'\e[2m'
+    c_bold=$'\e[1m' c_end=$'\e[0m' erase=$'\r\e[K'
+else
+    tty=no cols=80
+    c_green="" c_red="" c_yellow="" c_dim="" c_bold="" c_end="" erase=""
+fi
+
+# ---------- Utilities ----------
+
+now() {
+    local us=${EPOCHREALTIME:-}
+    us=${us/[.,]/}
+    [[ -n $us ]] || us=$(date +%s%6N)
+    printf -v "$1" '%d' $(( us / 1000 ))
+}
+
+hsize() { numfmt --to=iec -- "${1:-0}"; }
+
+duration() {
+    local ms=$1 s=$(( $1 / 1000 ))
+    if (( s >= 3600 )); then printf '%dh%02dm' $(( s / 3600 )) $(( s % 3600 / 60 ))
+    elif (( s >= 60 )); then printf '%dm%02ds' $(( s / 60 )) $(( s % 60 ))
+    else printf '%d.%ds' "$s" $(( ms % 1000 / 100 ))
+    fi
+}
+
+speed() {
+    if (( $2 > 0 )); then printf '%s/s' "$(hsize $(( $1 * 1000 / $2 )))"; else printf -- '-'; fi
+}
+
+# ---------- Output: the terminal gets a summary, the log gets the details ----------
+
+to_log() {
+    [[ -n $log ]] || return 0
+    printf '%(%T)T  %s\n' -1 "$*" >> "$log"
+}
+
+raw() {
+    [[ -n $log ]] || return 0
+    printf '%s\n' "$*" >> "$log"
+}
+
+message() {
+    local fd=$1 color=$2 symbol=$3
+    shift 3
+    printf '%s%s%(%T)T%s %s%s%s %s\n' "$erase" "$c_dim" -1 "$c_end" "$color" "$symbol" "$c_end" "$*" >&"$fd"
+    to_log "$symbol $*"
+}
+
+info()    { message 3 "" " " "$*"; }
+success() { message 3 "$c_green" "✓" "$*"; }
+warn()    { message 4 "$c_yellow" "!" "$*"; }
+error()   { message 4 "$c_red" "✗" "$*"; }
+detail()  { to_log "  $*"; }
+
+title() {
+    printf '%s\n%s▸ %s%s\n' "$erase" "$c_bold" "$*" "$c_end" >&3
+    raw ""
+    raw "──────── $* ────────"
+}
+
+clear_line() {
+    if [[ $tty == yes ]]; then printf '%s' "$erase" >&3; fi
+}
+
+bar() {
+    [[ $tty == yes ]] || return 0
+    local current=$1 total=$2 text=$3 pct=0 filled empty line
+    if (( total > 0 )); then pct=$(( current * 100 / total )); fi
+    if (( pct > 100 )); then pct=100; fi
+    printf -v filled '%*s' $(( pct / 5 )) ''
+    printf -v empty '%*s' $(( 20 - pct / 5 )) ''
+    printf -v line '         %s%s %3d%%  %s / %s  %s' \
+        "${filled// /█}" "${empty// /░}" "$pct" "$(hsize "$current")" "$(hsize "$total")" "$text"
+    printf '%s%s' "$erase" "${line:0:cols-1}" >&3
+}
+
+# Asks and leaves the answer in the variable $1. read -p writes to stderr, which while
+# it works goes to the log line by line: without 2>&4 it would not be seen.
+ask() {
+    read -rp "$2" "$1" 2>&4
+}
+
+# Anything that leaks to stderr (ssh, podman, sha256sum...) is shown and kept in the log
+capture_stderr() {
+    local line
+    # Ctrl+C must not silence it: the log and the messages go on until the end
+    trap '' INT
+    while IFS= read -r line; do
+        printf '%s%s\n' "$erase" "$line" >&4
+        printf '%(%T)T  [stderr] %s\n' -1 "$line" >> "$log"
+    done
+}
+
+# ---------- Server connection ----------
+
+# With ssh the command is sent to the server; without ssh, bash -c parses it again just
+# like ssh would, so the rest of the script does not care which mode it is in.
+on_server() {
+    if [[ $use_ssh == yes ]]; then
+        # Built on this side on purpose: the data is already protected with %q
+        # shellcheck disable=SC2029
+        ssh "${ssh_opts[@]}" "$dest" "$@"
+    else
+        bash -c "$*"
+    fi
+}
+
+# Turns "1 3 5", "1,3" or "all" into elements of "services", without repeats.
+# Leaves them in "result". An empty answer means none.
+choose() {
+    local answer=${1,,}
+    local n group
+    local -a numbers
+    local -A seen=()
+
+    answer=${answer//,/ }
+    result=()
+    if [[ $answer == all ]]; then
+        result=("${services[@]}")
+        return 0
+    fi
+    read -ra numbers <<< "$answer"
+    for n in "${numbers[@]}"; do
+        if [[ ! $n =~ ^[1-9][0-9]*$ ]] || (( n > ${#services[@]} )); then
+            echo "Invalid option: $n" >&2
+            return 1
+        fi
+        group=${services[n - 1]}
+        if [[ -z ${seen[$group]:-} ]]; then
+            seen[$group]=1
+            result+=("$group")
+        fi
+    done
+}
+
+# Checks the services given by name and leaves them in "result", without repeats.
+# $1 = where they were looked for, to say it in the error
+choose_by_name() {
+    local place=$1 group
+    local -A seen=()
+    shift
+    result=()
+    for group in "$@"; do
+        if [[ " ${services[*]} " != *" $group "* ]]; then
+            echo "There is no service called '$group' in $place" >&2
+            return 1
+        fi
+        if [[ -z ${seen[$group]:-} ]]; then
+            seen[$group]=1
+            result+=("$group")
+        fi
+    done
+}
+
+# ---------- Options ----------
+
+usage_error() {
+    echo "$*" >&2
+    echo "Run 'cbr${command:+ $command} --help' to see how to use it" >&2
+    exit 2
+}
+
+# Nothing starting with "-": ssh would take it as an option (some run commands)
+valid_host() { [[ $1 =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9.:-]*$ ]]; }
+valid_port() { [[ $1 =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
+
+# Reads the options of "command". Leaves use_ssh empty if nobody said where.
+parse_options() {
+    local place=""
+    use_ssh=""
+    while (( $# > 0 )); do
+        case $1 in
+            -h|--help) usage "$command"; exit 0 ;;
+            --host|--port|--service|--restart|--to|--from|--keep)
+                if [[ -z ${2:-} || $2 == -* ]]; then usage_error "$1 needs a value"; fi
+                ;;
+        esac
+        case $command:$1 in
+            backup:--local|restore:--local) place+=x use_ssh=no ;;
+            backup:--host|restore:--host)   place+=x use_ssh=yes dest=$2; shift ;;
+            backup:--port|restore:--port)   port=$2; shift ;;
+            backup:--all|restore:--all)     all=yes ;;
+            backup:--service|restore:--service) asked_services+=("$2"); shift ;;
+            backup:--restart)               asked_restart+=("$2"); shift ;;
+            backup:--to|restore:--from)     path=$2; shift ;;
+            backup:--yes|prune:--yes)       yes=yes ;;
+            backup:--allow-shared)          allow_shared=yes ;;
+            restore:--dry-run)              DRY_RUN=yes ;;
+            prune:--keep)                   keep_last=$2; shift ;;
+            *:-*)                           usage_error "Unknown option for $command: $1" ;;
+            backup:*|restore:*)             asked_services+=("$1") ;;
+            *)
+                if [[ -n $path ]]; then usage_error "Only one folder is expected"; fi
+                path=$1
+                ;;
+        esac
+        shift
+    done
+    if (( ${#place} > 1 )); then usage_error "Use --local or --host, only once"; fi
+    if [[ $all == yes ]] && (( ${#asked_services[@]} > 0 )); then
+        usage_error "Give the services or --all, not both"
+    fi
+    if [[ -n $port && $use_ssh != yes ]]; then usage_error "--port needs --host"; fi
+    if [[ -n $dest ]] && ! valid_host "$dest"; then usage_error "--host: expected user@server"; fi
+    if [[ -n $port ]] && ! valid_port "$port"; then usage_error "--port: expected a number between 1 and 65535"; fi
+}
+
+full_path() { realpath -m -- "${1/#\~/$HOME}"; }
+
+# Asks where to work, if it was not given as an option. $1 = question
+ask_place() {
+    local answer
+    [[ -z $use_ssh ]] || return 0
+    ask answer "$1 [Y/n]: "
+    case ${answer,,} in
+        ""|y|yes) use_ssh=yes ;;
+        n|no)     use_ssh=no ;;
+        *)
+            echo "Answer y or n" >&2
+            exit 1
+            ;;
+    esac
+}
+
+# Asks for the server, if it was not given as an option, and connects to it
+connect() {
+    if [[ $use_ssh == no ]]; then
+        dest="this machine" ssh_opts=()
+        return 0
+    fi
+    if [[ -z $dest ]]; then
+        ask dest "Enter the user and host as user@server: "
+        if [[ -z $dest ]]; then
+            echo "Nothing was entered" >&2
+            exit 1
+        elif ! valid_host "$dest"; then
+            echo "Wrong format (expected user@server)" >&2
+            exit 1
+        fi
+        ask port "Press Enter for the default port [22] or type another one: "
+    fi
+    port=${port:-22}
+    if ! valid_port "$port"; then
+        echo "The port must be a number between 1 and 65535" >&2
+        exit 1
+    fi
+
+    # A single shared connection (the password is asked once) and, preferably,
+    # the fastest cipher: AES-GCM uses the CPU's hardware acceleration.
+    ctl_dir=$(mktemp -d)
+    # shellcheck disable=SC2054
+    ssh_opts=(-o Port="$port" -o LogLevel=ERROR
+              -o Ciphers=^aes128-gcm@openssh.com,chacha20-poly1305@openssh.com
+              -o ControlMaster=auto -o "ControlPath=$ctl_dir/%C" -o ControlPersist=10m
+              # A dead connection is noticed after 5 minutes instead of hanging forever
+              -o ServerAliveInterval=30 -o ServerAliveCountMax=10)
+    # With nobody there, fail instead of waiting for a password (it needs a key)
+    if [[ $yes == yes ]]; then ssh_opts+=(-o BatchMode=yes); fi
+
+    if ! ssh "${ssh_opts[@]}" "$dest" true; then
+        echo "Connection failed" >&2
+        exit 1
+    fi
+    echo "Connection OK"
+}
+
+# ---------- Backups in a folder ----------
+
+# Leaves in "all_backups" the backups of $1, the newest first, and in
+# "complete_services" the services of each one that can be restored
+find_backups() {
+    local d s list
+    all_backups=() complete_services=()
+    for d in "$1"/backup_*; do
+        [[ -d $d && ! -L $d && ${d##*/} =~ ^backup_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{4}$ ]] || continue
+        # The name carries date and time: reversed, the newest comes first
+        all_backups=("$d" "${all_backups[@]}")
+        list=""
+        # Only a complete service counts (with manifest and checksums)
+        for s in "$d"/*/; do
+            s=${s%/}
+            if [[ -f $s/MANIFEST.tsv && -f $s/SHA256SUMS ]]; then list+="${list:+ }${s##*/}"; fi
+        done
+        complete_services[$d]=$list
+    done
+}
+
+# "backup_2026-01-31_0300" -> "2026-01-31 03:00"
+backup_date() {
+    local when=${1##*/backup_}
+    printf '%s %s:%s' "${when%_*}" "${when:11:2}" "${when:13:2}"
+}
+
+backup_line() {
+    local list=${complete_services[$1]}
+    list=${list// /, }
+    printf '  %s  %6s  %s  (%s)' "$(backup_date "$1")" "$(du -sh -- "$1" | cut -f1)" "${1##*/}" "${list:-no complete services}"
+}
+
+# Decided PER SERVICE, not by date: each service keeps its $2 newest copies, however old
+# they are. A folder is old only if it is not among the kept ones of any service it holds,
+# or if it failed halfway (without complete services it cannot be restored). One of the last
+# day without complete services stays: another backup may be writing it right now.
+find_old_backups() {
+    local d s started
+    local -a servs
+    local -A keep=() copies=()
+    find_backups "$1"
+    old_backups=()
+    for d in "${all_backups[@]}"; do
+        read -ra servs <<< "${complete_services[$d]}"
+        for s in "${servs[@]}"; do
+            copies[$s]=$(( ${copies[$s]:-0} + 1 ))
+            if (( copies[$s] <= $2 )); then keep[$d]=1; fi
+        done
+        if (( ${#servs[@]} == 0 )); then
+            started=$(date -d "$(backup_date "$d")" +%s 2> /dev/null) || started=0
+            if (( started > $(date +%s) - 86400 )); then keep[$d]=1; fi
+        fi
+    done
+    for d in "${all_backups[@]}"; do
+        if [[ -z ${keep[$d]:-} ]]; then old_backups+=("$d"); fi
+    done
+}
+
+show_old_backups() {
+    local d line
+    echo >&3
+    info "There are ${#old_backups[@]} old backups in $1 that are no longer needed"
+    info "(each service keeps its $2 newest backups):"
+    for d in "${old_backups[@]}"; do
+        line=$(backup_line "$d")
+        printf '%s\n' "$line" >&3
+        raw "$line"
+    done
+}
+
+# Nothing is deleted without typing "delete"
+ask_delete_old() {
+    local answer
+    # Whatever was typed while it was working does not count as an answer
+    if [[ -t 0 ]]; then
+        while read -r -t 0 _; do read -r _ || break; done
+    fi
+    ask answer "To delete them type 'delete' (Enter = delete nothing): " || answer=""
+    detail "Answer: '$answer'"
+    if [[ $answer != delete ]]; then
+        info "Nothing was deleted"
+        return 1
+    fi
+}
+
+delete_old_backups() {
+    local d rc=0
+    for d in "${old_backups[@]}"; do
+        if rm -rf -- "$d"; then
+            detail "Deleted: $d"
+        else
+            warn "Could not delete $d"
+            rc=1
+        fi
+    done
+    if (( rc == 0 )); then success "Old backups deleted"; fi
+    return "$rc"
+}
+
+# ---------- Backup: talking to the server ----------
+
+# Turns the events sent by the server ("@@TYPE<tab>data...") into terminal and log output
+backup_route() {
+    local line ev a b c d total=0 label="" count=0 vel
+    while IFS= read -r line; do
+        if [[ $line == *'@@PROG '* ]]; then
+            a=${line#*@@PROG }
+            vel=${a##*, }
+            bar "${a%% *}" "$total" "$label  ${vel%)}"
+            continue
+        elif [[ $line != @@* ]]; then
+            detail "server: $line"
+            continue
+        fi
+        IFS=$'\t' read -r ev a b c d <<< "${line#@@}"
+        case $ev in
+            INFO) info "$a" ;;
+            DET)  detail "  $a" ;;
+            WARN) warn "$a" ;;
+            ERROR|CRITICAL) error "$a" ;;
+            ITEM)
+                count=$(( count + 1 ))
+                detail "$(printf '%-7s %7s  %s  →  %s' "$b" "$(hsize "$a")" "$d" "$c")"
+                ;;
+            SPACE)
+                info "$(hsize "$a") to copy in $count items · free on the server: $(hsize "$b")"
+                detail "Needs $(hsize "$c") free in $d (compression: $COMPRESSION)"
+                if (( c > b )); then
+                    error "Not enough space: $(hsize "$c") needed in $d. The service was not touched"
+                fi
+                ;;
+            STOPPED)
+                message 3 "$c_yellow" "■" "Stopped; copying..."
+                ;;
+            ALREADY_STOPPED)
+                message 3 "$c_yellow" "■" "It was already stopped: it is backed up and left stopped"
+                ;;
+            COPYING)
+                total=$a label="$b $c"
+                if [[ $tty == yes ]]; then detail "Copying $b $c ($(hsize "$a"))"
+                else info "Copying $b $c ($(hsize "$a"))"
+                fi
+                ;;
+            COPIED)
+                clear_line
+                detail "  copied in $(duration "$a") ($(speed "$total" "$a"))"
+                ;;
+            STARTED)
+                message 3 "$c_green" "▶" "Started again · it was down for $(duration "$a")"
+                ;;
+            COMPRESSING) info "Compressing with zstd -$ZSTD_LEVEL..." ;;
+            COMPRESSED)
+                detail "$(printf '%-45s %7s → %7s (%d%%)' "$a" "$(hsize "$b")" "$(hsize "$c")" $(( b > 0 ? c * 100 / b : 0 )))"
+                ;;
+            READY)
+                info "Ready on the server: $(hsize "$a") → $(hsize "$b") ($(( a > 0 ? b * 100 / a : 0 ))% of the original)"
+                ;;
+            *) detail "server: $line" ;;
+        esac
+    done
+}
+
+fetch() {
+    case $method in
+        rsync) rsync -rt --partial -e "ssh ${ssh_opts[*]}" "$dest:$1" "$2" ;;
+        scp)   scp -r -q "${ssh_opts[@]}" "$dest:$1" "$2" ;;
+        local) mv -- "$1" "$2" ;;
+    esac
+}
+
+# A network cut must not waste the copy: rsync goes on from where it was, scp starts over
+fetch_with_retries() {
+    local try
+    for (( try = 1; ; try++ )); do
+        if fetch "$1" "$2"; then return 0; fi
+        if [[ $method == local ]] || (( try >= DOWNLOAD_TRIES )); then return 1; fi
+        warn "${1##*/}: the download was cut (try $try of $DOWNLOAD_TRIES); trying again in ${RETRY_WAIT}s"
+        sleep "$RETRY_WAIT"
+    done
+}
+
+inventory() {
+    local group=$1
+    local inventory b key value
+    local binds=()
+
+    if [[ ! $group =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+        error "Suspicious service name: $group"
+        exit 1
+    fi
+
+    if [[ -n ${inventory_cache[$group]:-} ]]; then
+        inventory=${inventory_cache[$group]}
+    else
+        inventory=$(on_server bash -s -- "$group" <<'EOF'
+set -euo pipefail
+group=$1
+conts=$(podman ps -a --filter "label=com.docker.compose.project=$group" --format '{{.Names}}')
+
+if [[ -n $conts ]]; then
+    echo "type compose"
+    mapfile -t cont_list <<< "$conts"
+    podman inspect "${cont_list[0]}" --format 'dir {{index .Config.Labels "com.docker.compose.project.working_dir"}}'
+    podman inspect "${cont_list[0]}" --format 'files {{index .Config.Labels "com.docker.compose.project.config_files"}}'
+else
+    echo "type standalone"
+    cont_list=("$group")
+    unit=$(podman inspect "$group" --format '{{index .Config.Labels "PODMAN_SYSTEMD_UNIT"}}')
+    if [[ -n $unit ]] && systemctl --user cat "$unit" &>/dev/null; then
+        echo "unit $unit"
+        echo "source $(systemctl --user show -p SourcePath --value "$unit")"
+    fi
+fi
+
+podman inspect "${cont_list[@]}" \
+    --format '{{range .Mounts}}{{if eq .Type "volume"}}volume {{.Name}}{{else}}bind {{.Source}}{{end}}{{println}}{{end}}' \
+    | sed '/^$/d' | sort -u
+EOF
+) || return 1
+        inventory_cache[$group]=$inventory
+    fi
+
+    type="" dir="" files="" unit="" source=""
+    volumes=() binds_to_copy=() skipped=()
+
+    while read -r key value; do
+        case $key in
+            type)   type=$value ;;
+            dir)    dir=$value ;;
+            files)  files=$value ;;
+            unit)   unit=$value ;;
+            source) source=$value ;;
+            volume) volumes+=("$value") ;;
+            bind)   binds+=("$value") ;;
+        esac
+    done <<< "$inventory"
+
+    # Standalone with a real systemd unit = Quadlet: it is stopped with systemctl, not podman
+    if [[ $type == standalone && -n $unit ]]; then
+        type=quadlet
+    fi
+
+    for b in "${binds[@]}"; do
+        if [[ -n $dir && ( $b == "$dir" || $b == "$dir"/* ) ]]; then
+            skipped+=("$b (already inside the config folder)")
+            continue
+        fi
+        case $b in
+            /etc/*|/usr/*|/dev/*|/proc/*|/sys/*|/run/*|/var/run/*) skipped+=("$b (system path)") ;;
+            *) binds_to_copy+=("$b") ;;
+        esac
+    done
+}
+
+# What the running containers can write to, one per line: "service|container|type|volume or path"
+list_writable_mounts() {
+    on_server bash -s <<'EOF'
+set -euo pipefail
+running=$(podman ps --format '{{.Names}}')
+[[ -n $running ]] || exit 0
+mapfile -t list <<< "$running"
+names='{{$name := .Name}}{{$project := index .Config.Labels "com.docker.compose.project"}}'
+place='{{if eq .Type "volume"}}{{.Name}}{{else}}{{.Source}}{{end}}'
+line='{{or $project $name}}|{{$name}}|{{.Type}}|'$place'{{println}}'
+podman inspect "${list[@]}" --format "$names{{range .Mounts}}{{if .RW}}$line{{end}}{{end}}"
+EOF
+}
+
+# Finds out if the data of the loaded service can be changed, while it is being copied, by a
+# container of another service that is running. Leaves one line for each case in shared_notes.
+find_shared() {
+    local group=$1 other cont kind what mine
+    local -A seen=()
+    while IFS='|' read -r other cont kind what; do
+        if [[ -z $what || $other == "$group" ]]; then continue; fi
+        if [[ $kind == volume ]]; then
+            for mine in "${volumes[@]}"; do
+                if [[ $mine == "$what" ]]; then seen["$mine is also in use by $cont"]=1; fi
+            done
+        else
+            # The same folder, one inside it or one that contains it
+            for mine in "${binds_to_copy[@]}" ${dir:+"$dir"}; do
+                if [[ $mine/ == "${what%/}"/* || $what/ == "$mine"/* ]]; then
+                    seen["$mine is also in use by $cont"]=1
+                fi
+            done
+        fi
+    done <<< "$writable_mounts"
+    for mine in "${!seen[@]}"; do shared_notes+=("$group: $mine"); done
+}
+
+log_inventory() {
+    detail "Type: $type"
+    if [[ -n $dir ]]; then detail "Compose folder: $dir"; fi
+    if [[ -n $files ]]; then detail "Compose files: $files"; fi
+    if [[ -n $unit ]]; then detail "systemd unit: $unit ($source)"; fi
+    local o
+    for o in "${skipped[@]}"; do detail "Not backed up: $o"; done
+}
+
+list_containers() {
+    on_server bash -s <<'EOF'
+podman ps -a --format '{{or (index .Labels "com.docker.compose.project") .Names}} {{.Names}}' | sort
+EOF
+}
+
+# Finds a folder on disk for the temporary copy and creates it. $1 = yes: skip the ones in RAM
+find_server_tmp() {
+    on_server "bash -s -- $(printf '%q ' "$@")" <<'EOF'
+set -euo pipefail
+check_ram=$1
+shift
+for d in "$@"; do
+    fs=$(findmnt -no FSTYPE -T "$d")
+    if [[ $check_ram == yes && $fs == tmpfs ]]; then continue; fi
+    t=$(mktemp -d "$d/.backup_XXXXXXXX")
+    echo "tmp $t"
+    echo "fs $fs"
+    echo "free $(df -B1 --output=avail -- "$t" | tail -n 1 | tr -d ' ')"
+    echo "host $(uname -n)"
+    echo "podman $(podman --version | awk '{print $NF}')"
+    echo "kernel $(uname -r)"
+    echo "rsync $(command -v rsync >/dev/null && echo yes || echo no)"
+    exit 0
+done
+echo "Neither /tmp nor /var/tmp is on disk (both are in RAM)" >&2
+exit 1
+EOF
+}
+
+# Runs $BACKUP_SCRIPT on the server for the service whose inventory is loaded.
+# Leaves what it returns in "remote_output".
+backup_remote() {
+    local action=$1 group=$2 rc=0 args v b
+    local params=("$action" "$group" "$type" "$dir" "$files" "$unit" "$source"
+                  "$remote_tmp" "$ZSTD_LEVEL" "$COMPRESSION")
+    for v in "${volumes[@]}"; do params+=("v:$v"); done
+    for b in "${binds_to_copy[@]}"; do params+=("b:$b"); done
+    # ssh joins everything into one string that the server parses again; %q makes
+    # every value arrive whole and nothing gets executed.
+    printf -v args '%q ' "${params[@]}"
+    # $( ) waits for route to finish (it inherits its output), so no message
+    # arrives late or gets mixed with what comes next.
+    remote_output=$(on_server "bash -s -- $args" <<< "$BACKUP_SCRIPT" 2> >(backup_route)) || rc=$?
+    return "$rc"
+}
+
+# ---------- Phases of each service ----------
+
+# Stops, copies, starts and compresses on the server. Server exit codes:
+# 3 = backup is fine but it did NOT start again, 4 = it failed and did NOT start again,
+# 5 = it does not fit on the server (nothing was touched).
+phase_server() {
+    local group=$1 rc=0 key value
+
+    if ! inventory "$group"; then
+        error "Could not check $group on the server"
+        return 1
+    fi
+    if [[ -z $type ]]; then
+        error "Could not tell what type of service $group is"
+        return 1
+    fi
+    if [[ $type == compose && -z $dir ]]; then
+        error "$group is compose but Podman does not say which folder it lives in; not touching it"
+        return 1
+    fi
+    log_inventory
+    info "$type · volumes: ${#volumes[@]} · binds: ${#binds_to_copy[@]}"
+
+    backup_remote backup "$group" || rc=$?
+    while read -r key value; do
+        case $key in
+            original)   r_original[$group]=$value ;;
+            compressed) r_compressed[$group]=$value ;;
+            stopped)    r_stopped[$group]=$value ;;
+            download)   r_download[$group]=$value ;;
+        esac
+    done <<< "$remote_output"
+    return "$rc"
+}
+
+# Runs in the background while the server works on the next service
+download() {
+    local group=$1 size=$2 t0 t1 free
+    now t0
+
+    if [[ $method != local ]]; then
+        free=$(df -B1 --output=avail -- "$folder" | tail -n 1)
+        free=${free//[[:space:]]/}
+        if (( size > free )); then
+            error "$group does not fit in $folder: it needs $(hsize "$size"), there is $(hsize "$free")"
+            return 1
+        fi
+        message 3 "$c_dim" "↓" "$group: downloading $(hsize "$size") in the background ($method)"
+    fi
+
+    if ! fetch_with_retries "$remote_tmp/$group" "$folder/"; then
+        error "$group: the download failed"
+        return 1
+    fi
+
+    if [[ $method != local ]]; then
+        now t1
+        detail "$group: downloaded in $(duration $(( t1 - t0 ))) ($(speed "$size" $(( t1 - t0 ))))"
+        if ! (cd -- "$folder/$group" && sha256sum -c --quiet SHA256SUMS >&2); then
+            error "$group: the files arrived damaged"
+            return 1
+        fi
+        on_server "rm -rf -- $(printf '%q' "$remote_tmp/$group")" \
+            || warn "$group: could not delete its temporary copy on the server"
+    fi
+
+    now t1
+    echo "$t1" > "$state_dir/$group"
+    if [[ $method == local ]]; then
+        success "$group saved · $(hsize "$size")"
+    else
+        success "$group saved and verified · $(hsize "$size") in $(duration $(( t1 - t0 ))) ($(speed "$size" $(( t1 - t0 ))))"
+    fi
+}
+
+wait_download() {
+    [[ -n $download_pid ]] || return 0
+    local g=$download_group rc=0 current end
+
+    if [[ $tty == yes && $method != local ]]; then
+        while kill -0 "$download_pid" 2>/dev/null; do
+            current=$(du -sb -- "$folder/$g" 2>/dev/null | cut -f1) || current=0
+            bar "${current:-0}" "${r_download[$g]:-0}" "downloading $g"
+            sleep 0.5
+        done
+        clear_line
+    fi
+    wait "$download_pid" || rc=$?
+    download_pid="" download_group=""
+
+    if [[ -s $state_dir/$g ]]; then end=$(< "$state_dir/$g"); else now end; fi
+    r_time[$g]=$(( end - r_start[$g] ))
+    if (( rc != 0 )); then
+        r_state[$g]="download failed"
+        failed+=("$g")
+        if [[ $method != local ]]; then kept_on_server+=("$g"); fi
+    elif [[ " ${critical[*]} " == *" $g "* ]]; then
+        r_state[$g]="saved, but LEFT STOPPED"
+    else
+        r_state[$g]="OK"
+    fi
+}
+
+backup() {
+    local group=$1 rc=0 end
+    now end
+    r_start[$group]=$end
+
+    phase_server "$group" || rc=$?
+    if (( rc == 5 )) && [[ -n $download_pid ]]; then
+        info "Waiting for the download of $download_group to finish to free up space, then retrying"
+        wait_download
+        rc=0
+        phase_server "$group" || rc=$?
+    fi
+
+    case $rc in
+        0|3)
+            if (( rc == 3 )); then critical+=("$group"); fi
+            r_state[$group]="downloading"
+            wait_download
+            download "$group" "${r_download[$group]:-0}" &
+            download_pid=$! download_group=$group
+            return 0
+            ;;
+        4)
+            critical+=("$group")
+            r_state[$group]="failed and LEFT STOPPED"
+            ;;
+        5)  r_state[$group]="no space on the server" ;;
+        *)
+            r_state[$group]="failed on the server"
+            error "$group failed (code $rc); the details are in backup.log"
+            ;;
+    esac
+    failed+=("$group")
+    now end
+    r_time[$group]=$(( end - r_start[$group] ))
+}
+
+# ---------- Final report ----------
+
+backup_write_header() {
+    local local_free
+    local_free=$(df -B1 --output=avail -- "$folder" | tail -n 1)
+    raw "════════════════ Podman services backup ════════════════"
+    raw "Started:             $(date '+%F %T')"
+    raw "Local machine:       ${HOSTNAME:-?} ($(id -un))"
+    if [[ $use_ssh == yes ]]; then
+        raw "Server:              $dest, port $port (name: $srv_host)"
+    else
+        raw "Server:              this machine"
+    fi
+    raw "Podman / kernel:     $srv_podman / $srv_kernel"
+    raw "Temporary folder:    $remote_tmp ($srv_fs, free $(hsize "$srv_free"))"
+    raw "Destination:         $folder (free $(hsize "${local_free//[[:space:]]/}"))"
+    if [[ $COMPRESSION == while_copying ]]; then
+        raw "Compression:         zstd -$ZSTD_LEVEL, while copying (with the service stopped)"
+    else
+        raw "Compression:         zstd -$ZSTD_LEVEL, after starting the service again"
+    fi
+    raw "Transfer:            $method"
+    raw "Services:            ${chosen[*]}"
+    raw "Restart at the end:  ${restart_at_end[*]:-none}"
+    local note
+    for note in "${shared_notes[@]}"; do raw "Shared data:         $note"; done
+}
+
+backup_show_summary() {
+    local g row
+    local -a rows=()
+
+    printf -v row '%-22s %8s %9s %9s %9s  %s' Service Data Backup Stopped Time State
+    rows+=("$row")
+    for g in "${chosen[@]}"; do
+        printf -v row '%-22s %8s %9s %9s %9s  %s' "$g" \
+            "$( [[ -n ${r_original[$g]:-} ]] && hsize "${r_original[$g]}" || echo -)" \
+            "$( [[ -n ${r_compressed[$g]:-} ]] && hsize "${r_compressed[$g]}" || echo -)" \
+            "$( [[ -n ${r_stopped[$g]:-} ]] && duration "${r_stopped[$g]}" || echo -)" \
+            "$( [[ -n ${r_time[$g]:-} ]] && duration "${r_time[$g]}" || echo -)" \
+            "${r_state[$g]:-not started}"
+        rows+=("$row")
+    done
+
+    printf '\n%s%s%s\n' "$c_bold" "${rows[0]}" "$c_end" >&3
+    printf '%s\n' "${rows[@]:1}" >&3
+    raw ""
+    raw "════════════════ Summary ════════════════"
+    for row in "${rows[@]}"; do raw "$row"; done
+}
+
+write_restore_howto() {
+    local g manifest file type_e origin restore
+    raw ""
+    raw "════════════════ How to restore ════════════════"
+    raw "Copy the service folder to the server, cd into it and, with the service stopped,"
+    raw "run the commands for each file. 'podman unshare' gives back the original owners."
+    raw "(Or the easy way: cbr restore does all of this, with a safety net.)"
+    for g in "${chosen[@]}"; do
+        manifest=$folder/$g/MANIFEST.tsv
+        [[ -f $manifest ]] || continue
+        raw ""
+        raw "[$g]"
+        raw "  sha256sum -c SHA256SUMS"
+        while IFS=$'\t' read -r file type_e origin restore _; do
+            if [[ $type_e == volume ]]; then
+                raw "  podman volume create $origin   # if it no longer exists"
+                raw "  zstd -dc $file | podman volume import $origin -"
+            else
+                raw "  zstd -dc $(printf '%q' "$file") | podman unshare tar -xf - -C $(printf '%q' "$restore")   # recreates $origin"
+            fi
+        done < <(tail -n +2 -- "$manifest")
+    done
+}
+
+# ---------- Cleanup ----------
+
+# The service was already stopped to make the copies that could not be downloaded: they stay
+# on the server until they are fetched. Everything else in the temporary folder is deleted.
+keep_on_server() {
+    local g others=""
+    for g in "${kept_on_server[@]}"; do
+        others+=" ! -name $(printf '%q' "$g")"
+        warn "$g: its copy is still on the server. To fetch it by hand:"
+        info "  rsync -rt --partial -e 'ssh -p $port' $dest:$remote_tmp/$g $(printf '%q' "$folder")/"
+    done
+    info "Check it there with 'sha256sum -c SHA256SUMS' and then delete it on the server"
+    info "(it takes up space and is not encrypted):"
+    info "  ssh -p $port $dest rm -rf -- $remote_tmp"
+    on_server "find $(printf '%q' "$remote_tmp") -mindepth 1 -maxdepth 1$others -exec rm -rf -- {} +" \
+        || warn "Could not delete the rest of $remote_tmp on the server"
+}
+
+clean_remote() {
+    [[ -n $remote_tmp ]] || return 0
+    if (( ${#kept_on_server[@]} > 0 )); then
+        keep_on_server
+        return 0
+    fi
+    on_server "rm -rf -- $(printf '%q' "$remote_tmp")" \
+        || warn "Could not delete $remote_tmp on the server; delete it by hand"
+}
+
+backup_on_exit() {
+    local rc=$?
+    if [[ -n $download_pid ]] && kill -0 "$download_pid" 2>/dev/null; then
+        pkill -TERM -P "$download_pid" 2>/dev/null || true
+        kill "$download_pid" 2>/dev/null || true
+        wait "$download_pid" 2>/dev/null || true
+        warn "Download of $download_group interrupted; whatever is in $folder/$download_group is incomplete"
+    fi
+    clean_remote
+    if [[ -n $ctl_dir ]]; then
+        ssh "${ssh_opts[@]}" -O exit "$dest" 2>/dev/null || true
+        rm -rf -- "$ctl_dir"
+    fi
+    if [[ -n $state_dir ]]; then rm -rf -- "$state_dir"; fi
+    if [[ -n $log && $finished == no ]]; then
+        raw ""
+        to_log "The script ended early (code $rc)"
+    fi
+    if [[ -n $capture_pid ]]; then
+        exec 2>&4
+        wait "$capture_pid" 2>/dev/null || true
+    fi
+}
+
+# ---------- Script that runs on the server ----------
+
+# It lives inside main() so bash reads all of it before starting: if the connection
+# drops halfway, no half-read script is left running with the service stopped.
+# It talks to this side through events on stderr ("@@TYPE<tab>data") and returns
+# results on stdout.
+read -r -d '' BACKUP_SCRIPT <<'EOF' || true
+main() {
+    set -Eeuo pipefail
+    # If the connection drops, do not die in the middle of a copy. On Ctrl+C or TERM,
+    # exit the normal way so the trap starts the service again.
+    trap '' HUP PIPE
+    trap 'exit 130' INT TERM
+    # Without SSH, bash inherits descriptors from the main script; if a container
+    # started here keeps one, the main script waits forever.
+    local fd
+    for fd in /proc/self/fd/*; do
+        fd=${fd##*/}
+        if (( fd > 2 )); then eval "exec $fd>&-" 2>/dev/null || true; fi
+    done
+    exec 5>&1 6>&2 1>&2
+
+    # No "local": the emergency trap runs AFTER main returns
+    action=$1 group=$2 type=$3 dir=$4 files=$5 unit=$6 source=$7 tmp=$8
+    local level=$9 mode=${10}
+    shift 10
+    local items=("$@")
+
+    event()  { local IFS=$'\t'; printf '@@%s\n' "$*" >&6 || true; }
+    result() { printf '%s %s\n' "$1" "$2" >&5 || true; }
+    now()    { local us=${EPOCHREALTIME:-}; us=${us/[.,]/}; [[ -n $us ]] || us=$(date +%s%6N); printf -v "$1" '%d' $(( us / 1000 )); }
+    trap 'event ERROR "«$BASH_COMMAND» failed (code $?)"' ERR
+
+    compose_args=(-p "$group")
+    local f file_list=()
+    if [[ -n $files ]]; then
+        IFS=, read -ra file_list <<< "$files"
+        for f in "${file_list[@]}"; do compose_args+=(-f "$f"); done
+    fi
+
+    exec 9>"${XDG_RUNTIME_DIR:-/tmp}/backup-podman-$group.lock"
+    if ! flock -n 9; then
+        event ERROR "Another backup is working with $group right now; not touching it"
+        exit 1
+    fi
+
+    running() {
+        if [[ $type == compose ]]; then
+            podman ps --filter "label=com.docker.compose.project=$group" --format '{{.Names}}'
+        else
+            podman ps --filter "name=^${group//./\\.}\$" --format '{{.Names}}'
+        fi
+    }
+
+    # If this runs inside a systemd job (a timer, a CI runner), systemd kills everything
+    # left in the job's cgroup when it ends, and the containers started here would be in it:
+    # they go in a scope of their own. Without a systemd user session they start the usual way.
+    own_scope=()
+    if systemd-run --user --scope --quiet --collect -- true &> /dev/null; then
+        own_scope=(systemd-run --user --scope --quiet --collect --)
+    fi
+
+    # Whatever is started here must not inherit the lock or the ssh channels
+    # (5, 6, 9): it would keep them open for as long as the container lives.
+    control() {
+        local -a wrap=()
+        if [[ $1 != stop ]]; then wrap=("${own_scope[@]}"); fi
+        case $type in
+            compose)    (cd -- "$dir" && "${wrap[@]}" podman-compose "${compose_args[@]}" "$1") ;;
+            quadlet)    systemctl --user "$1" "$unit" ;;
+            standalone) "${wrap[@]}" podman "$1" "$group" ;;
+            *)          echo "unknown service type '$type'"; return 1 ;;
+        esac 5>&- 6>&- 9>&- 2>&1 | sed -u $'s/^/@@DET\t/' >&2
+    }
+
+    # The containers that were running: those are the ones that must come back up.
+    # One that was already stopped (a one-shot job) does not count. No "local", because of the trap.
+    expected=() missing=""
+    take_expected() {
+        local list
+        list=$(running)
+        if [[ -n $list ]]; then mapfile -t expected <<< "$list"; fi
+    }
+
+    state_of() { podman container inspect --format '{{.State.Status}}' "$1" 2>/dev/null || echo absent; }
+
+    not_started() {
+        local c e
+        for c in "${expected[@]}"; do
+            e=$(state_of "$c")
+            if [[ $e != running ]]; then printf '%s (%s) ' "$c" "$e"; fi
+        done
+    }
+
+    # A Quadlet removes its container when it stops: "absent" also means stopped
+    not_stopped() {
+        local c e
+        for c in "${expected[@]}"; do
+            e=$(state_of "$c")
+            case $e in
+                exited|stopped|created|configured|absent) ;;
+                *) printf '%s (%s) ' "$c" "$e" ;;
+            esac
+        done
+    }
+
+    # $1 = not_started or not_stopped, $2 = seconds. Whatever did not get there is left in $missing
+    wait_state() {
+        local i
+        for (( i = 0; i <= $2; i++ )); do
+            missing=$("$1")
+            if [[ -z $missing ]]; then return 0; fi
+            sleep 1
+        done
+        return 1
+    }
+
+    # The answer from start is not trusted: the state of each container is checked.
+    # The sleep is because one that crashes on startup shows up as "running" for a moment.
+    all_started() {
+        if (( ${#expected[@]} == 0 )); then
+            missing="no containers"
+            return 1
+        fi
+        sleep 3
+        wait_state not_started 20
+    }
+
+    bring_up() {
+        control "$1" || event WARN "The $1 command returned an error; checking each container"
+    }
+
+    emergency_start() {
+        trap - EXIT
+        event WARN "Something failed; starting $group again"
+        bring_up start
+        if ! all_started; then
+            event CRITICAL "$group did NOT come back up: $missing. Start it by hand."
+            exit 4
+        fi
+        event INFO "Started again"
+    }
+
+    # /opt/mysql_data -> opt_mysql_data_1a2b3c4d; the suffix keeps /a_b/c and
+    # /a/b_c from ending up in the same file.
+    name_for() {
+        local n=${1#/}
+        n=${n//\//_}
+        printf '%s_%s' "$n" "$(printf '%s' "$1" | sha256sum | cut -c1-8)"
+    }
+
+    if [[ $action == restart ]]; then
+        event INFO "Restarting $group"
+        take_expected
+        # If it was stopped, restart starts it: all of its containers are checked
+        if (( ${#expected[@]} == 0 )); then
+            if [[ $type == compose ]]; then
+                mapfile -t expected < <(podman ps -a --filter "label=com.docker.compose.project=$group" --format '{{.Names}}')
+            else
+                expected=("$group")
+            fi
+        fi
+        bring_up restart
+        if ! all_started; then
+            event CRITICAL "$group did NOT come back up after the restart: $missing. Start it by hand."
+            exit 4
+        fi
+        return
+    fi
+
+    local base=$tmp/$group i
+    local -a e_type=() e_origin=() e_file=() e_dir=() e_obj=() e_size=()
+    local -A used=()
+
+    # Item to back up: type, origin, file, folder for tar -C, what to pack
+    add() {
+        if [[ -n ${used[$3]:-} ]]; then
+            event ERROR "$2 and ${used[$3]} would end up in the same file $3; not stopping anything"
+            exit 1
+        fi
+        used[$3]=$2
+        e_type+=("$1") e_origin+=("$2") e_file+=("$3") e_dir+=("$4") e_obj+=("$5")
+    }
+    add_path() {
+        add "$1" "$2" "$3" "$(dirname -- "$2")" "$(basename -- "$2")"
+    }
+
+    if [[ $type == compose ]]; then
+        add_path config "$dir" "config/$(basename -- "$dir").tar.zst"
+        for f in "${file_list[@]}"; do
+            if [[ $f == /* && $f != "$dir"/* ]]; then
+                add_path config "$f" "config/$(name_for "$f").tar.zst"
+            fi
+        done
+    elif [[ -n $source ]]; then
+        f=$(dirname -- "$source")
+        add_path config "$f" "config/$(name_for "$f").tar.zst"
+    fi
+
+    local item path mountpoint
+    for item in "${items[@]}"; do
+        path=${item#*:}
+        case $item in
+            v:*)
+                mountpoint=$(podman volume inspect "$path" --format '{{.Mountpoint}}')
+                add volume "$path" "volumes/$path.tar.zst" "$mountpoint" .
+                ;;
+            b:*) add_path bind "$path" "volumes/bind_$(name_for "$path").tar.zst" ;;
+        esac
+    done
+
+    if (( ${#e_type[@]} == 0 )); then
+        event ERROR "It has no config, volumes or binds to back up; not stopping it"
+        exit 1
+    fi
+
+    # Measure BEFORE stopping: if it does not fit, the service is not even touched
+    local paths=() output line total=0 free needed
+    for i in "${!e_type[@]}"; do paths+=("${e_dir[i]}/${e_obj[i]}"); done
+    output=$(podman unshare bash -ec 'for p; do du -sb -- "$p"; done' _ "${paths[@]}")
+    while IFS= read -r line; do e_size+=("${line%%[[:space:]]*}"); done <<< "$output"
+    for i in "${!e_type[@]}"; do
+        total=$(( total + e_size[i] ))
+        event ITEM "${e_size[i]}" "${e_type[i]}" "${e_file[i]}" "${e_origin[i]}"
+    done
+
+    free=$(df -B1 --output=avail -- "$tmp" | tail -n 1)
+    free=${free//[[:space:]]/}
+    if [[ $mode == while_copying ]]; then
+        needed=$(( total + total / 10 ))
+    else
+        needed=$(( total * 2 ))
+    fi
+    event SPACE "$total" "$free" "$needed" "$tmp"
+    if (( needed > free )); then
+        exit 5
+    fi
+
+    mkdir -p "$base/config" "$base/volumes"
+
+    # Service info file and the "recipe" of its containers: this way the restore does not
+    # have to guess the type, and a standalone container can be rebuilt.
+    # It goes BEFORE stopping (a Quadlet removes its container when it stops) and is
+    # best effort: if something fails there is a warning, but the backup never aborts.
+    local compose_f="" outside="" conts_list=""
+    local -a conts=()
+    for f in "${file_list[@]}"; do
+        f=${f#"$dir"/}
+        f=${f#./}
+        if [[ -n $f && $f != */* ]]; then compose_f+=${compose_f:+,}$f; else outside+=" $f"; fi
+    done
+    # With -f only the named files are loaded: an incomplete list is worse than none
+    if [[ -n $outside ]]; then
+        event WARN "The compose uses files outside its folder ($outside); on restore it is brought up with the default ones"
+        compose_f=""
+    fi
+    printf 'key\tvalue\ntype\t%s\nunit\t%s\ncompose_files\t%s\n' "$type" "$unit" "$compose_f" > "$base/SERVICE.tsv"
+    if [[ $type == compose ]]; then
+        conts_list=$(podman ps -a --filter "label=com.docker.compose.project=$group" --format '{{.Names}}') || conts_list=""
+        if [[ -n $conts_list ]]; then mapfile -t conts <<< "$conts_list"; fi
+    else
+        conts=("$group")
+    fi
+    if (( ${#conts[@]} == 0 )) ||
+       ! podman inspect "${conts[@]}" > "$base/CONTAINERS.json" 2> /dev/null ||
+       ! podman inspect "${conts[@]}" --format '{{.Name}}{{"\t"}}{{.ImageName}}{{"\t"}}{{.Image}}' > "$base/IMAGES.tsv" 2> /dev/null; then
+        rm -f -- "$base/CONTAINERS.json" "$base/IMAGES.tsv"
+        event WARN "Could not save the container recipe; the backup goes on without it"
+    fi
+
+    local was_running=no came_up=yes t_stopped t0 t1 dest every
+    if [[ -n $(running) ]]; then
+        was_running=yes
+        take_expected
+        trap emergency_start EXIT
+        now t_stopped
+        control stop
+        if ! wait_state not_stopped 30; then
+            event ERROR "It did not finish stopping: $missing; not copying anything. If it says stopping, start will not bring it up and it has to be recreated."
+            exit 1
+        fi
+        event STOPPED
+    else
+        event ALREADY_STOPPED
+    fi
+
+    # podman unshare = read as "root of the containers", to be able to copy
+    # MySQL/Postgres files that do not belong to your user
+    for i in "${!e_type[@]}"; do
+        dest=$base/${e_file[i]}
+        every=$(( e_size[i] / 10240 / 200 + 1 ))
+        event COPYING "${e_size[i]}" "${e_type[i]}" "${e_origin[i]}"
+        now t0
+        local tar_cmd=(podman unshare tar --numeric-owner --checkpoint="$every"
+                       --checkpoint-action='echo=@@PROG %{}T' -C "${e_dir[i]}" -cf)
+        if [[ $mode == while_copying ]]; then
+            "${tar_cmd[@]}" - "${e_obj[i]}" | zstd -q -T0 "-$level" -o "$dest"
+        else
+            "${tar_cmd[@]}" "${dest%.zst}" "${e_obj[i]}"
+        fi
+        now t1
+        event COPIED $(( t1 - t0 ))
+    done
+
+    if [[ $was_running == yes ]]; then
+        trap - EXIT
+        # If it does not start, do NOT abort: the copy is already fine and is kept anyway
+        bring_up start
+        if all_started; then
+            now t1
+            result stopped $(( t1 - t_stopped ))
+            event STARTED $(( t1 - t_stopped ))
+        else
+            event CRITICAL "$group did NOT come back up: $missing. Start it by hand. (The backup is still saved.)"
+            came_up=no
+        fi
+    fi
+
+    if [[ $mode == afterwards ]]; then
+        event COMPRESSING
+        for i in "${!e_type[@]}"; do
+            zstd -q -T0 "-$level" --rm -- "$base/${e_file[i]%.zst}"
+        done
+    fi
+
+    cd -- "$base"
+    local compressed total_comp=0 restore
+    printf 'file\ttype\torigin\trestore_to\tbytes_original\tbytes_compressed\n' > MANIFEST.tsv
+    for i in "${!e_type[@]}"; do
+        compressed=$(stat -c %s -- "${e_file[i]}")
+        total_comp=$(( total_comp + compressed ))
+        restore=${e_dir[i]}
+        if [[ ${e_type[i]} == volume ]]; then restore=${e_origin[i]}; fi
+        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "${e_file[i]}" "${e_type[i]}" "${e_origin[i]}" \
+            "$restore" "${e_size[i]}" "$compressed" >> MANIFEST.tsv
+        event COMPRESSED "${e_file[i]}" "${e_size[i]}" "$compressed"
+    done
+    local -a signed=("${e_file[@]}" MANIFEST.tsv SERVICE.tsv)
+    if [[ -f CONTAINERS.json ]]; then signed+=(CONTAINERS.json IMAGES.tsv); fi
+    sha256sum -- "${signed[@]}" > SHA256SUMS
+
+    result original "$total"
+    result compressed "$total_comp"
+    output=$(du -sb .)
+    result download "${output%%[[:space:]]*}"
+    event READY "$total" "$total_comp"
+
+    if [[ $came_up == no ]]; then
+        exit 3
+    fi
+}
+main "$@"
+EOF
+
+# ---------- cbr backup ----------
+
+check_backup_options() {
+    local text
+    local -a missing=()
+    readonly ZSTD_LEVEL=${ZSTD_LEVEL:-1}
+    readonly COMPRESSION=${COMPRESSION:-while_copying}
+    readonly KEEP_LAST=${KEEP_LAST:-3}
+    # Tries for each download and seconds between them (the wait is shorter in the tests)
+    readonly DOWNLOAD_TRIES=3 RETRY_WAIT=${RETRY_WAIT:-15}
+    if [[ ! $ZSTD_LEVEL =~ ^([1-9]|1[0-9])$ ]]; then
+        echo "ZSTD_LEVEL must be a number from 1 to 19" >&2
+        exit 1
+    fi
+    if [[ $COMPRESSION != while_copying && $COMPRESSION != afterwards ]]; then
+        echo "COMPRESSION must be 'while_copying' or 'afterwards'" >&2
+        exit 1
+    fi
+    if [[ ! $KEEP_LAST =~ ^[1-9][0-9]{0,2}$ ]]; then
+        echo "KEEP_LAST must be a number, 1 or higher (got '$KEEP_LAST')" >&2
+        exit 1
+    fi
+    [[ $yes == yes ]] || return 0
+    if [[ -z $use_ssh ]]; then missing+=("--local or --host"); fi
+    if [[ $all == no ]] && (( ${#asked_services[@]} == 0 )); then missing+=("--all or --service"); fi
+    if [[ -z $path ]]; then missing+=("--to"); fi
+    if (( ${#missing[@]} > 0 )); then
+        printf -v text '%s, ' "${missing[@]}"
+        usage_error "With --yes nothing is asked. Missing: ${text%, }"
+    fi
+}
+
+# Fills "services" and "containers" and shows them numbered
+show_services() {
+    local list row group cont i
+    local -a rows
+    list=$(list_containers)
+    if [[ -z $list ]]; then
+        echo "No containers found on $dest" >&2
+        exit 1
+    fi
+    mapfile -t rows <<< "$list"
+    services=()
+    for row in "${rows[@]}"; do
+        group=${row%% *}
+        cont=${row#* }
+        if [[ -z ${containers[$group]:-} ]]; then
+            services+=("$group")
+            containers[$group]=$cont
+        else
+            containers[$group]+=", $cont"
+        fi
+    done
+    echo
+    for i in "${!services[@]}"; do
+        group=${services[i]}
+        printf '  %2d) %-20s %s%s%s\n' "$((i + 1))" "$group" "$c_dim" "${containers[$group]}" "$c_end"
+    done
+    echo
+}
+
+# Leaves the answers in "chosen" and "restart_at_end"
+choose_services() {
+    local answer by_name=no
+    if [[ $all == yes ]] || (( ${#asked_services[@]} > 0 )); then by_name=yes; fi
+    if [[ $all == yes ]]; then
+        result=("${services[@]}")
+    elif [[ $by_name == yes ]]; then
+        choose_by_name "$dest" "${asked_services[@]}" || exit 2
+    else
+        ask answer "Services to back up (e.g. 1 2 5 or 'all'): "
+        choose "$answer" || exit 1
+    fi
+    chosen=("${result[@]}")
+    if (( ${#chosen[@]} == 0 )); then
+        echo "No service was chosen" >&2
+        exit 1
+    fi
+
+    if [[ $by_name == yes ]] || (( ${#asked_restart[@]} > 0 )); then
+        choose_by_name "$dest" "${asked_restart[@]}" || exit 2
+    else
+        ask answer "Restart any service when done? (e.g. 6, Enter for none): "
+        choose "$answer" || exit 1
+    fi
+    restart_at_end=("${result[@]}")
+}
+
+offer_delete_old() {
+    find_old_backups "$path" "$KEEP_LAST"
+    (( ${#old_backups[@]} > 0 )) || return 0
+    show_old_backups "$path" "$KEEP_LAST"
+    if [[ $yes == yes ]]; then
+        info "Nothing was deleted: with --yes it never is. To delete them: cbr prune"
+        return 0
+    fi
+    if ask_delete_old; then delete_old_backups || true; fi
+}
+
+cmd_backup() {
+    local program
+    check_backup_options
+    ask_place "Are the containers on another server (use SSH)?"
+    trap backup_on_exit EXIT
+    trap 'exit 130' INT TERM
+    connect
+    if [[ $use_ssh == no ]]; then
+        for program in podman tar zstd sha256sum; do
+            if ! command -v "$program" >/dev/null; then
+                echo "The program '$program' is missing on this machine" >&2
+                exit 1
+            fi
+        done
+    fi
+    show_services
+    choose_services
+
+    if [[ -z $path ]]; then ask path "Folder to store the backups in (e.g. /media/disk/backups): "; fi
+    if [[ -z $path ]]; then
+        echo "No folder was given" >&2
+        exit 1
+    fi
+    path=$(full_path "$path")
+    folder="$path/backup_$(date +%F_%H%M)"
+    if [[ -e $folder ]]; then
+        echo "$folder already exists (another backup from this same minute). Wait a minute and run it again." >&2
+        exit 1
+    fi
+
+    echo
+    echo "Checking services..."
+    writable_mounts=$(list_writable_mounts) || echo "Could not check if other services use the same data" >&2
+    for group in "${chosen[@]}"; do
+        if ! inventory "$group"; then
+            echo "Could not check $group on $dest" >&2
+            exit 1
+        fi
+        printf '\n  %s%s%s (%s)\n' "$c_bold" "$group" "$c_end" "$type"
+        printf '    config:   %s\n' "${dir:-${source%/*}}"
+        for v in "${volumes[@]}"; do printf '    volume:   %s\n' "$v"; done
+        for b in "${binds_to_copy[@]}"; do printf '    bind:     %s\n' "$b"; done
+        for o in "${skipped[@]}"; do printf '    %sskipped:  %s%s\n' "$c_dim" "$o" "$c_end"; done
+        find_shared "$group"
+    done
+
+    if (( ${#shared_notes[@]} > 0 )); then
+        printf '\n%sCareful: other services that keep running can change this data while it is copied:%s\n' "$c_yellow" "$c_end"
+        printf '  %s\n' "${shared_notes[@]}"
+        echo "If they write to it, stop them before going on or that copy may be inconsistent."
+        if [[ $yes == yes && $allow_shared == no ]]; then
+            echo "Nothing was backed up. To go on anyway, add --allow-shared" >&2
+            exit 1
+        fi
+    fi
+
+    echo
+    echo "They will be stopped one at a time while they are copied: ${chosen[*]}"
+    if (( ${#restart_at_end[@]} > 0 )); then
+        echo "When done, these will be restarted: ${restart_at_end[*]}"
+    fi
+    echo "Destination: $folder"
+    if [[ $yes == no ]]; then
+        ask confirm "Continue? [y/N]: "
+        if [[ ${confirm,,} != y ]]; then
+            echo "Cancelled."
+            exit 0
+        fi
+    fi
+
+    # mkdir without -p on the last folder: if it already exists, fail instead of mixing backups
+    if ! mkdir -p -- "$path" || ! mkdir -- "$folder"; then
+        echo "Could not create $folder" >&2
+        exit 1
+    fi
+    log=$folder/backup.log
+    : > "$log"
+    exec 2> >(capture_stderr)
+    capture_pid=$!
+    state_dir=$(mktemp -d)
+    now t_start
+
+    # The temporary copy must NOT go to RAM (tmpfs): tens of GB in RAM would bring the
+    # server down. Without SSH the work happens inside the destination and is just moved at the end.
+    if [[ $use_ssh == yes ]]; then
+        candidates=(yes /tmp /var/tmp)
+    else
+        candidates=(no "$folder")
+    fi
+    server_info=$(find_server_tmp "${candidates[@]}") || exit 1
+
+    srv_tmp="" srv_fs="" srv_free=0 srv_host="" srv_podman="" srv_kernel="" srv_rsync=no
+    while read -r key value; do
+        case $key in
+            tmp)    srv_tmp=$value ;;
+            fs)     srv_fs=$value ;;
+            free)   srv_free=$value ;;
+            host)   srv_host=$value ;;
+            podman) srv_podman=$value ;;
+            kernel) srv_kernel=$value ;;
+            rsync)  srv_rsync=$value ;;
+        esac
+    done <<< "$server_info"
+
+    # This folder is removed with rm -rf: make sure it is exactly what we expect
+    if [[ $use_ssh == yes ]]; then
+        [[ $srv_tmp =~ ^/(var/)?tmp/\.backup_[A-Za-z0-9]{8}$ ]] || srv_tmp=""
+    elif [[ ${srv_tmp%/*} != "$folder" || ! ${srv_tmp##*/} =~ ^\.backup_[A-Za-z0-9]{8}$ ]]; then
+        srv_tmp=""
+    fi
+    if [[ -z $srv_tmp ]]; then
+        error "Unexpected temporary folder on the server"
+        exit 1
+    fi
+    remote_tmp=$srv_tmp
+
+    if [[ $use_ssh == no ]]; then
+        method=local
+    elif [[ $srv_rsync == yes ]] && command -v rsync >/dev/null; then
+        method=rsync
+    else
+        method=scp
+    fi
+
+    backup_write_header
+    info "Backing up ${#chosen[@]} service(s) to $folder"
+    if [[ $method == scp ]]; then
+        warn "rsync is not on both machines: using scp (slower and cannot resume)"
+    fi
+
+    n=0
+    for group in "${chosen[@]}"; do
+        n=$(( n + 1 ))
+        title "[$n/${#chosen[@]}] $group"
+        backup "$group"
+    done
+    if [[ -n $download_pid && $method != local ]]; then
+        title "Finishing the download of $download_group"
+    fi
+    wait_download
+
+    for group in "${restart_at_end[@]}"; do
+        title "Restarting $group"
+        restart_rc=0
+        if inventory "$group"; then backup_remote restart "$group" || restart_rc=$?; else restart_rc=1; fi
+        if (( restart_rc == 0 )); then
+            success "$group restarted"
+        else
+            error "The restart of $group failed"
+            failed+=("restart of $group")
+            if (( restart_rc == 4 )); then critical+=("$group"); fi
+        fi
+    done
+
+    now t_end
+    finished=yes
+    backup_show_summary
+    write_restore_howto
+    raw ""
+    info "Total time: $(duration $(( t_end - t_start )))"
+    info "Details and restore commands: $log"
+    if (( ${#critical[@]} > 0 )); then
+        error "ATTENTION: these services were left STOPPED, start them by hand: ${critical[*]}"
+    fi
+    if (( ${#failed[@]} > 0 )); then
+        error "Finished with errors in: ${failed[*]}"
+        exit 1
+    fi
+    # With services stopped the urgent thing is to start them, not to clean up
+    if (( ${#critical[@]} == 0 )); then
+        offer_delete_old
+    fi
+    success "All done. Backups in: $folder"
+}
+
+# ---------- Read and validate the backup ----------
+
+readonly HEADER=$'file\ttype\torigin\trestore_to\tbytes_original\tbytes_compressed'
+
+# The manifest decides what gets renamed and where things are extracted: a tampered
+# manifest must not be able to write to the system or escape with "..".
+allowed_path() {
+    local r=$1
+    [[ $r == /* && $r != */ && $r != *//* && "$r/" != */../* && "$r/" != */./* ]] || return 1
+    case $r in
+        /home|/root|/etc|/etc/*|/usr|/usr/*|/bin|/bin/*|/sbin|/sbin/*|/lib|/lib/*|/lib64|/lib64/*| \
+        /boot|/boot/*|/dev|/dev/*|/proc|/proc/*|/sys|/sys/*|/run|/run/*|/var/run|/var/run/*) return 1 ;;
+    esac
+}
+
+# Checks one row; uses the variables of read_manifest and leaves the why in "reason"
+valid_row() {
+    case $type in
+        config)       [[ $file =~ ^config/[A-Za-z0-9._-]+\.tar\.zst$ ]] ;;
+        volume|bind) [[ $file =~ ^volumes/[A-Za-z0-9._-]+\.tar\.zst$ ]] ;;
+        *) reason="unknown type '$type'"; return 1 ;;
+    esac || { reason="odd file name '$file'"; return 1; }
+    if [[ ! -f $d/$file ]]; then reason="the file $file is missing"; return 1; fi
+    if [[ ! $bytes =~ ^[0-9]+$ ]]; then reason="odd size '$bytes'"; return 1; fi
+    if [[ $type == volume ]]; then
+        if [[ ! $origin =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ || $restore != "$origin" ]]; then
+            reason="odd volume name '$origin'"
+            return 1
+        fi
+    elif [[ $origin == *[\|,]* ]]; then
+        reason="the path '$origin' contains | or ,"
+        return 1
+    elif ! allowed_path "$origin"; then
+        reason="path not allowed: '$origin'"
+        return 1
+    elif [[ $restore != "$(dirname -- "$origin")" ]]; then
+        reason="'$restore' is not the folder of '$origin'"
+        return 1
+    fi
+}
+
+# Fills m_file, m_type, m_origin, m_restore and m_bytes with the rows of DIR/MANIFEST.tsv
+read_manifest() {
+    local d=$1 header file type origin restore bytes _comp reason n=1
+    local -A seen=()
+    m_file=() m_type=() m_origin=() m_restore=() m_bytes=()
+    if [[ ! -f $d/MANIFEST.tsv ]]; then
+        error "There is no MANIFEST.tsv in $d"
+        return 1
+    fi
+    {
+        IFS= read -r header || true
+        if [[ $header != "$HEADER" ]]; then
+            error "$d/MANIFEST.tsv is not in the format of cbr backup"
+            return 1
+        fi
+        while IFS=$'\t' read -r file type origin restore bytes _comp; do
+            n=$(( n + 1 ))
+            if ! valid_row; then
+                error "$d/MANIFEST.tsv, row $n: $reason. Not restoring this service"
+                return 1
+            fi
+            # Two parts in the same place would overwrite each other (and the rollback would delete the original)
+            if [[ -n ${seen[$origin]:-} ]]; then
+                error "$d/MANIFEST.tsv, row $n: $origin appears twice. Not restoring this service"
+                return 1
+            fi
+            seen[$origin]=1
+            m_file+=("$file") m_type+=("$type") m_origin+=("$origin")
+            m_restore+=("$restore") m_bytes+=("$bytes")
+        done
+    } < "$d/MANIFEST.tsv"
+    if (( ${#m_file[@]} == 0 )); then
+        error "$d/MANIFEST.tsv is empty"
+        return 1
+    fi
+}
+
+# Every file in the manifest must be signed in SHA256SUMS and match
+verify_sums() {
+    local d=$1 a
+    if [[ ! -f $d/SHA256SUMS ]]; then
+        error "There is no SHA256SUMS in $d"
+        return 1
+    fi
+    for a in "${m_file[@]}" MANIFEST.tsv; do
+        if ! awk -v a="$a" '$2 == a { found = 1 } END { exit !found }' "$d/SHA256SUMS"; then
+            error "$a is not in SHA256SUMS"
+            return 1
+        fi
+    done
+    if ! (cd -- "$d" && sha256sum -c --quiet SHA256SUMS >&2); then
+        error "The files in $d do not match SHA256SUMS: the backup is damaged"
+        return 1
+    fi
+}
+
+# Backups carry SERVICE.tsv (the service info file): it says what type of service it is.
+# Backups without it: the type is detected from the saved config.
+# Leaves s_type (compose|quadlet|standalone), s_dir, s_unit, s_members, s_compose_f, s_image
+# and s_names (the containers of the service, comma separated).
+detect_service() {
+    local d=$1 group=$2 i f member root
+    local -a list
+    s_type=standalone s_dir="" s_unit="" s_members="" s_compose_f="" s_image="" s_names=""
+    if [[ -f $d/SERVICE.tsv ]]; then
+        read_service_info "$d" "$group"
+        return
+    fi
+    for i in "${!m_type[@]}"; do
+        [[ ${m_type[i]} == config ]] || continue
+        f=$d/${m_file[i]}
+        mapfile -t list < <(zstd -dc -- "$f" | tar -t | LC_ALL=C sort)
+
+        if [[ ${m_origin[i]} == */containers/systemd || ${m_origin[i]} == */containers/systemd/* ]]; then
+            detect_quadlet "$f" "$group" "${m_origin[i]}"
+            return
+        fi
+
+        root=${m_origin[i]##*/}
+        for member in "${list[@]}"; do
+            case ${member#"$root"/} in
+                docker-compose.yml|docker-compose.yaml|compose.yml|compose.yaml|podman-compose.yml|podman-compose.yaml)
+                    s_type=compose s_dir=${m_origin[i]}
+                    return 0
+                    ;;
+            esac
+        done
+        # Any other .yml/.yaml in the folder that has "services:" is also compose
+        for member in "${list[@]}"; do
+            [[ $member == "$root"/*.y*ml && ${member#"$root"/} != */* ]] || continue
+            if zstd -dc -- "$f" | tar -xOf - "$member" | grep -Ec '^services:' > /dev/null; then
+                s_type=compose s_dir=${m_origin[i]}
+                return 0
+            fi
+        done
+    done
+}
+
+read_service_info() {
+    local d=$1 group=$2 key value type="" cf="" i x
+    local -a xs
+    if ! awk '$2 == "SERVICE.tsv" { found = 1 } END { exit !found }' "$d/SHA256SUMS" 2>/dev/null; then
+        error "$d/SERVICE.tsv is not signed in SHA256SUMS"
+        return 1
+    fi
+    while IFS=$'\t' read -r key value; do
+        case $key in
+            type)             type=$value ;;
+            compose_files) cf=$value ;;
+        esac
+    done < "$d/SERVICE.tsv"
+    if [[ -f $d/IMAGES.tsv ]] && awk '$2 == "IMAGES.tsv" { found = 1 } END { exit !found }' "$d/SHA256SUMS"; then
+        s_image=$(awk -F'\t' 'NR == 1 { print $2 }' "$d/IMAGES.tsv")
+        s_image=${s_image//[^[:print:]]/}
+        # The first column holds the names of its containers: they are used to check
+        # whether other containers are using those names today
+        while IFS=$'\t' read -r x _; do
+            if [[ ! $x =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+                error "$d/IMAGES.tsv: odd container name '$x'"
+                return 1
+            fi
+            s_names+=${s_names:+,}$x
+        done < "$d/IMAGES.tsv"
+    fi
+
+    case $type in
+        compose)
+            # The compose folder is the first config the backup holds
+            for i in "${!m_type[@]}"; do
+                if [[ ${m_type[i]} == config ]]; then s_dir=${m_origin[i]}; break; fi
+            done
+            if [[ -z $s_dir ]]; then
+                error "$group is compose but the backup does not include its folder"
+                return 1
+            fi
+            IFS=, read -ra xs <<< "$cf"
+            for x in "${xs[@]}"; do
+                if [[ ! $x =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+                    error "$d/SERVICE.tsv: odd compose file name '$x'"
+                    return 1
+                fi
+            done
+            s_type=compose s_compose_f=$cf
+            ;;
+        quadlet)
+            for i in "${!m_type[@]}"; do
+                if [[ ${m_type[i]} == config && ( ${m_origin[i]} == */containers/systemd || ${m_origin[i]} == */containers/systemd/* ) ]]; then
+                    detect_quadlet "$d/${m_file[i]}" "$group" "${m_origin[i]}"
+                    return
+                fi
+            done
+            error "$group is a Quadlet but the backup does not include its units"
+            return 1
+            ;;
+        standalone) s_type=standalone ;;
+        *)
+            error "$d/SERVICE.tsv: odd service type '$type'"
+            return 1
+            ;;
+    esac
+}
+
+# Finds the .container unit of the service. If the folder holds ALL the units, it leaves
+# in s_members only what belongs to it: its files, its drop-in and the units it uses.
+detect_quadlet() {
+    local f=$1 group=$2 origin=$3 member m base name content line value
+    local -a list
+    local -A uses=()
+    mapfile -t list < <(zstd -dc -- "$f" | tar -t | LC_ALL=C sort)
+    for m in "${list[@]}"; do
+        # These names end up in mv and tar -x: nothing outside the folder, and the comma is the separator
+        if [[ $m == /* || "/$m/" == */../* || $m == *[,\|]* ]]; then
+            error "The Quadlet backup contains a file with an odd name: $m"
+            return 1
+        fi
+    done
+    for member in "${list[@]}"; do
+        [[ $member == *.container ]] || continue
+        base=${member##*/}
+        base=${base%.container}
+        content=$(zstd -dc -- "$f" | tar -xOf - "$member")
+        if [[ $group != "$base" && $group != "systemd-$base" &&
+              $'\n'$content$'\n' != *$'\nContainerName='"$group"$'\n'* ]]; then
+            continue
+        fi
+        s_type=quadlet s_unit=$base.service
+        # In its own subfolder everything belongs to it
+        [[ $origin == */containers/systemd ]] || return 0
+        while IFS= read -r line; do
+            [[ $line =~ ^(Volume|Network|Pod|Image|Mount)[[:space:]]*=[[:space:]]*([^:[:space:]]+) ]] || continue
+            value=${BASH_REMATCH[2]}
+            case $value in *.volume|*.network|*.pod|*.image|*.build|*.kube) uses[$value]=1 ;; esac
+        done <<< "$content"
+        for m in "${list[@]}"; do
+            [[ $m != */ ]] || continue
+            name=${m##*/}
+            if [[ ${name%.*} == "$base" || $m == */"$base".container.d/* || -n ${uses[$name]:-} ]]; then
+                s_members+=${s_members:+,}$m
+            fi
+        done
+        return 0
+    done
+    error "Could not find the Quadlet unit of $group in ${f##*/}"
+    return 1
+}
+
+# Fills "services" with the folders of DIR that have a MANIFEST.tsv
+services_en() {
+    local f name
+    services=()
+    for f in "$1"/*/MANIFEST.tsv; do
+        [[ -f $f ]] || continue
+        f=${f%/MANIFEST.tsv}
+        name=${f##*/}
+        if [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+            services+=("$name")
+        else
+            warn "Skipping the folder $f: its name is odd"
+        fi
+    done
+}
+
+# PATH can be the folder of one service, of one backup (backup_...) or the one that
+# holds several backups (then it asks which one). Leaves backup_dir and services.
+load_backup() {
+    local path=${1%/} d n name when answer
+    local -a backups=()
+    backup_dir="" services=()
+
+    if [[ -f $path/MANIFEST.tsv ]]; then
+        backup_dir=$(dirname -- "$path")
+        services=("${path##*/}")
+        return 0
+    fi
+    services_en "$path"
+    if (( ${#services[@]} > 0 )); then
+        backup_dir=$path
+        return 0
+    fi
+
+    # The name carries the date: reversed, the newest comes first
+    for d in "$path"/backup_*/; do
+        d=${d%/}
+        if compgen -G "$d/*/MANIFEST.tsv" > /dev/null; then backups=("$d" "${backups[@]}"); fi
+    done
+    if (( ${#backups[@]} == 0 )); then
+        error "No backups found in $path"
+        return 1
+    fi
+
+    echo >&3
+    for n in "${!backups[@]}"; do
+        name=${backups[n]##*/}
+        when=${name#backup_}
+        if [[ $when =~ ^([0-9-]{10})_([0-9]{2})([0-9]{2})$ ]]; then
+            when="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}:${BASH_REMATCH[3]}"
+        fi
+        printf '  %2d) %-16s %s%s · %s%s\n' $(( n + 1 )) "$when" "$c_dim" \
+            "$(du -sh -- "${backups[n]}" | cut -f1)" "$name" "$c_end" >&3
+    done
+    echo >&3
+    ask answer "Which backup? (Enter = the newest): "
+    answer=${answer:-1}
+    if [[ ! $answer =~ ^[1-9][0-9]*$ ]] || (( answer > ${#backups[@]} )); then
+        error "Invalid option: $answer"
+        return 1
+    fi
+    backup_dir=${backups[answer - 1]}
+    services_en "$backup_dir"
+}
+
+# Paths under /home/<another user> are moved to the home of whoever restores
+remap_home() {
+    local old=$1 new=$2 i
+    for i in "${!m_type[@]}"; do
+        [[ ${m_type[i]} != volume && ${m_origin[i]} == "$old"/* ]] || continue
+        m_origin[i]=$new${m_origin[i]#"$old"}
+        m_restore[i]=$new${m_restore[i]#"$old"}
+    done
+}
+
+# ---------- Talking to the server ----------
+
+# Turns the events sent by the server ("@@TYPE<tab>data...") into terminal and log output
+restore_route() {
+    local line ev a b c total=0 label=""
+    # On Ctrl+C keep showing what the server reports until it is done
+    trap '' INT
+    while IFS= read -r line; do
+        if [[ $line == *'@@PROG '* ]]; then
+            a=${line#*@@PROG }
+            bar "${a%% *}" "$total" "$label"
+            continue
+        elif [[ $line != @@* ]]; then
+            detail "server: $line"
+            continue
+        fi
+        IFS=$'\t' read -r ev a b c <<< "${line#@@}"
+        case $ev in
+            INFO)            info "$a" ;;
+            DET)             detail "  $a" ;;
+            WARN)            warn "$a" ;;
+            ERROR|CRITICAL)  error "$a" ;;
+            STOPPED)         message 3 "$c_yellow" "■" "Stopped; restoring..." ;;
+            ALREADY_STOPPED) message 3 "$c_yellow" "■" "It was stopped" ;;
+            EXTRACTING)
+                total=$a label="$b $c"
+                if [[ $tty == yes ]]; then detail "Extracting $b $c ($(hsize "$a"))"
+                else info "Extracting $b $c ($(hsize "$a"))"
+                fi
+                ;;
+            EXTRACTED)
+                clear_line
+                detail "  extracted in $(duration "$a") ($(speed "$total" "$a"))"
+                ;;
+            STARTED)         message 3 "$c_green" "▶" "Started · it was down for $(duration "$a")" ;;
+            REVERTING)       warn "Putting $a back the way it was" ;;
+            *)               detail "server: $line" ;;
+        esac
+    done
+}
+
+# Runs $RESTORE_SCRIPT on the server for a service that is already built. Leaves what it returns in "remote_output".
+restore_remote() {
+    local action=$1 group=$2 rc=0 args
+    local -a items params
+    mapfile -t items <<< "${svc_items[$group]}"
+    params=("$action" "$group" "${svc_type[$group]}" "${svc_dir[$group]}" "${svc_unit[$group]}"
+            "${svc_files[$group]}" "${svc_stamp[$group]}" "${svc_compose_f[$group]:-}"
+            "${svc_names[$group]:-}" "${svc_set_aside[$group]:-no}" "${r_started[$group]:-}" "${items[@]}")
+    # ssh joins everything into one string that the server parses again; %q makes
+    # every value arrive whole and nothing gets executed.
+    printf -v args '%q ' "${params[@]}"
+    # $( ) waits for route to finish (it inherits its output), so no message
+    # arrives late or gets mixed with what comes next.
+    if [[ $use_ssh == yes && $action != check ]]; then
+        # Once the service is stopped, cutting ssh would leave the server working blind:
+        # ssh runs in its own session (Ctrl+C does not reach it); here we warn and wait.
+        trap 'cancelled=yes; warn "The server is still working on $group; wait for it to finish (cutting it halfway would leave half-written data). After that I will not go on with the others."' INT
+        # shellcheck disable=SC2029
+        remote_output=$(setsid -w ssh "${ssh_opts[@]}" "$dest" "bash -s -- $args" <<< "$RESTORE_SCRIPT" 2> >(restore_route)) || rc=$?
+        trap 'exit 130' INT
+    else
+        remote_output=$(on_server "bash -s -- $args" <<< "$RESTORE_SCRIPT" 2> >(restore_route)) || rc=$?
+    fi
+    return "$rc"
+}
+
+# ---------- Script that runs on the server ----------
+
+# It lives inside main() so bash reads all of it before starting: if the connection
+# drops halfway, no half-read script is left running with the service stopped.
+# Parameters: action group type dir unit files stamp compose_f names set_aside started item...
+# (compose_f: compose files, comma separated; empty = the default ones;
+#  names: its containers, comma separated; set_aside: yes = set aside the ones that are
+#  not its own; started: the set-aside ones that were running, to bring them back that way)
+# Each item: type|file|origin|restore|bytes|members. No tabs on purpose: with a tab,
+# %q uses $'…', which the server shell does not understand if it is dash or fish.
+read -r -d '' RESTORE_SCRIPT <<'EOF' || true
+main() {
+    set -Eeuo pipefail
+    trap '' HUP PIPE
+    trap 'exit 130' INT TERM
+    # Without SSH, bash inherits descriptors from the main script; if a container
+    # started here keeps one, the main script waits forever.
+    local fd
+    for fd in /proc/self/fd/*; do
+        fd=${fd##*/}
+        if (( fd > 2 )); then eval "exec $fd>&-" 2>/dev/null || true; fi
+    done
+    exec 5>&1 6>&2 1>&2
+
+    action=$1 group=$2 type=$3 dir=$4 unit=$5 files=$6 stamp=$7 compose_f=$8
+    names=$9 set_aside_foreign=${10} started=${11}
+    shift 11
+    items=("$@")
+    lock=${XDG_RUNTIME_DIR:-/tmp}/backup-podman-$group.lock
+
+    event()  { local IFS=$'\t'; printf '@@%s\n' "$*" >&6 || true; }
+    result() { printf '%s %s\n' "$1" "$2" >&5 || true; }
+    now()    { local us=${EPOCHREALTIME:-}; us=${us/[.,]/}; [[ -n $us ]] || us=$(date +%s%6N); printf -v "$1" '%d' $(( us / 1000 )); }
+    trap 'event ERROR "«$BASH_COMMAND» failed (code $?)"' ERR
+
+    running() {
+        if [[ $type == compose ]]; then
+            podman ps --filter "label=com.docker.compose.project=$group" --format '{{.Names}}'
+        else
+            podman ps --filter "name=^${group//./\\.}\$" --format '{{.Names}}'
+        fi
+    }
+
+    exists() {
+        if [[ $type == compose ]]; then
+            [[ -n $(podman ps -a --filter "label=com.docker.compose.project=$group" --format '{{.Names}}') ]]
+        else
+            podman container exists "$group"
+        fi
+    }
+
+    # There are containers of a compose with this name but compose was not detected here:
+    # we would not know how to stop it, so it is left alone (it would mean restoring under a running database)
+    foreign_compose() {
+        [[ $type != compose && -n $(podman ps -a --filter "label=com.docker.compose.project=$group" --format '{{.Names}}') ]]
+    }
+
+    # Containers with the names of this service that do not belong to it (another compose,
+    # another unit or made by hand; e.g. someone brought it up in a hurry from another folder).
+    # They hold the names: what gets restored could not be started. One line for each:
+    # "name where it comes from".
+    foreign() {
+        local n project folder unit_c
+        local -a xs
+        [[ -n $names ]] || return 0
+        IFS=, read -ra xs <<< "$names"
+        for n in "${xs[@]}"; do
+            [[ -n $(podman ps -a --filter "name=^${n//./\\.}\$" --format '{{.Names}}') ]] || continue
+            IFS='|' read -r project folder unit_c < <(podman inspect "$n" --format \
+                '{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "PODMAN_SYSTEMD_UNIT"}}')
+            case $type in
+                compose) [[ $project != "$group" ]] || continue ;;
+                quadlet) [[ $unit_c != "$unit" ]] || continue ;;
+                *)       [[ $n != "$group" ]] || continue ;;
+            esac
+            if [[ -n $project ]]; then printf '%s project %s, folder %s\n' "$n" "$project" "${folder:-?}"
+            elif [[ -n $unit_c ]]; then printf '%s service %s\n' "$n" "$unit_c"
+            else printf '%s created by hand\n' "$n"
+            fi
+        done
+    }
+
+    # Mountpoint of a volume; empty or "/" would mean rm -rf of everything
+    mount_dir() {
+        local mp
+        mp=$(podman volume inspect "$1" --format '{{.Mountpoint}}')
+        if [[ $mp != /?* || $mp == / ]]; then
+            event ERROR "The volume $1 has no valid folder ('$mp')"
+            return 1
+        fi
+        printf '%s' "$mp"
+    }
+
+    read_item() {
+        IFS='|' read -r i_type i_file i_origin i_restore i_bytes i_members <<< "$1"
+    }
+
+    # What an item replaces on disk: its folder or, for a Quadlet, only its files
+    paths_item() {
+        local m
+        local -a ms
+        paths=()
+        if [[ -n $i_members ]]; then
+            IFS=, read -ra ms <<< "$i_members"
+            for m in "${ms[@]}"; do paths+=("$i_restore/$m"); done
+        else
+            paths=("$i_origin")
+        fi
+    }
+
+    # First parent that exists, to measure the disk where it will land
+    existing() {
+        local p=$1
+        while [[ ! -e $p ]]; do p=$(dirname -- "$p"); done
+        printf '%s' "$p"
+    }
+
+    # As "root of the containers": this is how things are really set aside and extracted
+    can_write() { podman unshare test -w "$1"; }
+    is_empty() { [[ -d $1 && ! -L $1 && -z $(podman unshare ls -A -- "$1") ]]; }
+
+    # To set a folder aside by renaming it, the parent folder must be writable
+    can_rename() {
+        # Only for the tests (and only without SSH): pretend the parent folder belongs to root
+        [[ ",${RESTORE_TEST_NO_RENAME:-}," != *",$1,"* ]] && can_write "$(dirname -- "$1")"
+    }
+
+    # Moving between two places is only instant (and needs no extra space) if they are on the
+    # same filesystem and the same mount point (a btrfs subvolume counts as a different one)
+    same_disk() {
+        local a b
+        a=$(existing "$1") b=$(existing "$2")
+        [[ $(stat -c %d -- "$a") == "$(stat -c %d -- "$b")" &&
+           $(df --output=target -- "$a" | tail -n 1) == "$(df --output=target -- "$b" | tail -n 1)" ]]
+    }
+
+    # The folder is yours and has data, but its parent belongs to root (typical: /opt): it cannot
+    # be renamed, so what is inside is moved to ~/.before_restore/<stamp><path>
+    before_in_home() { printf '%s' "$HOME/.before_restore/$stamp$1"; }
+    moves_to_home() {
+        [[ -d $1 && ! -L $1 ]] && can_write "$1" && ! can_rename "$1" &&
+            same_disk "$1" "$HOME/.before_restore"
+    }
+
+    # Will it be possible to set aside what is there and extract? If not, which folder has to
+    # be prepared with sudo (create it, change its owner or set aside what it holds). Typical
+    # on a new machine: /opt belongs to root and the user cannot create anything there.
+    check_permissions() {
+        local p=$i_origin
+        if [[ -n $i_members ]]; then
+            can_write "$(existing "$i_restore")" || result no_permission "create $i_restore"
+            return 0
+        fi
+        if [[ -e $p || -L $p ]]; then
+            if is_empty "$p"; then
+                can_write "$p" || result no_permission "chown $p"
+            elif moves_to_home "$p"; then
+                result in_home "$(before_in_home "$p")"
+                if [[ -e $(before_in_home "$p") ]]; then result clash "$(before_in_home "$p")"; fi
+            elif ! can_rename "$p"; then
+                result no_permission "set_aside $p"
+            fi
+        elif ! can_write "$(existing "$i_restore")"; then
+            result no_permission "create $p"
+        fi
+    }
+
+    check() {
+        local p item place mp hsize free
+        local -a programs=(podman tar zstd sha256sum flock)
+        local -A needs=()
+
+        result home "$HOME"
+        result user "$(id -un)"
+        if foreign_compose; then result foreign_compose yes; fi
+        if [[ -n $(running) ]]; then result running yes; else result running no; fi
+        if exists; then result exists yes; else result exists no; fi
+        while IFS= read -r p; do result foreign "$p"; done < <(foreign)
+        case $type in
+            compose) programs+=(podman-compose) ;;
+            quadlet) programs+=(systemctl) ;;
+        esac
+        for p in "${programs[@]}"; do
+            command -v "$p" > /dev/null || result lacking "$p"
+        done
+
+        exec 9> "$lock"
+        if ! flock -n 9; then result busy yes; fi
+        exec 9>&-
+
+        for item in "${items[@]}"; do
+            read_item "$item"
+            if [[ $i_type == volume ]]; then
+                place=$(podman info --format '{{.Store.VolumePath}}')
+                if podman volume exists "$i_origin"; then
+                    mp=$(mount_dir "$i_origin")
+                    hsize=$(podman unshare du -sb -- "$mp" | cut -f1)
+                    result overwrite "volume $hsize $i_origin"
+                fi
+                if podman volume exists "$i_origin.before_restore_$stamp"; then
+                    result clash "volume $i_origin.before_restore_$stamp"
+                fi
+            else
+                place=$i_restore
+                paths_item
+                for p in "${paths[@]}"; do
+                    if [[ -e $p || -L $p ]]; then
+                        hsize=$(podman unshare du -sb -- "$p" | cut -f1)
+                        result overwrite "$i_type $hsize $p"
+                    fi
+                    if [[ -e $p.before_restore_$stamp ]]; then result clash "$p.before_restore_$stamp"; fi
+                done
+                check_permissions
+            fi
+            # What was there is renamed (not deleted): the restored data takes its full size in extra space
+            mp=$(df --output=target -- "$(existing "$place")" | tail -n 1)
+            needs[$mp]=$(( ${needs[$mp]:-0} + i_bytes ))
+        done
+        for mp in "${!needs[@]}"; do
+            free=$(df -B1 --output=avail -- "$mp" | tail -n 1)
+            free=${free//[[:space:]]/}
+            if (( needs[$mp] > free )); then
+                result no_space "${needs[$mp]} $free $mp"
+            fi
+        done
+    }
+
+    # Whatever is started here must not inherit the lock or the ssh channels
+    # (5, 6, 9): it would keep them open for as long as the container lives.
+    control() {
+        local x
+        local -a xs cf=()
+        if [[ -n $compose_f ]]; then
+            IFS=, read -ra xs <<< "$compose_f"
+            for x in "${xs[@]}"; do cf+=(-f "$x"); done
+        fi
+        case $type in
+            compose) (cd -- "$dir" && podman-compose -p "$group" "${cf[@]}" "$@") ;;
+            quadlet)
+                if [[ $1 == start ]]; then systemctl --user daemon-reload; fi
+                systemctl --user "$1" "$unit"
+                ;;
+            standalone)  podman "$1" "$group" ;;
+            *)       echo "unknown service type '$type'"; return 1 ;;
+        esac 5>&- 6>&- 9>&- 2>&1 | sed -u $'s/^/@@DET\t/' >&2
+    }
+
+    # If it already existed it is started as it was; if not (new server), compose creates it.
+    # If the config of a compose was restored, the containers are recreated so that they
+    # use it (volumes and binds are not touched).
+    with_config=no
+
+    # The containers that were running: those are the ones that must come back up.
+    # No "local": the emergency trap runs after the function returns.
+    expected=() missing="" tolerate_exit=no
+    take_expected() {
+        local list
+        list=$(running)
+        if [[ -n $list ]]; then mapfile -t expected <<< "$list"; fi
+    }
+
+    take_all() {
+        expected=()
+        if [[ $type != compose ]]; then
+            expected=("$group")
+            return 0
+        fi
+        local list
+        list=$(podman ps -a --filter "label=com.docker.compose.project=$group" --format '{{.Names}}')
+        if [[ -n $list ]]; then mapfile -t expected <<< "$list"; fi
+    }
+
+    state_of() { podman container inspect --format '{{.State.Status}}' "$1" 2>/dev/null || echo absent; }
+
+    not_started() {
+        local c e
+        for c in "${expected[@]}"; do
+            e=$(state_of "$c")
+            if [[ $e == running ]]; then continue; fi
+            # Freshly created ones: we cannot tell which were one-shot jobs, so a clean exit is not a failure
+            if [[ $e == exited && $tolerate_exit == yes && $(podman container inspect --format '{{.State.ExitCode}}' "$c") == 0 ]]; then
+                continue
+            fi
+            printf '%s (%s) ' "$c" "$e"
+        done
+    }
+
+    # A Quadlet removes its container when it stops: "absent" also means stopped
+    not_stopped() {
+        local c e
+        for c in "${expected[@]}"; do
+            e=$(state_of "$c")
+            case $e in
+                exited|stopped|created|configured|absent) ;;
+                *) printf '%s (%s) ' "$c" "$e" ;;
+            esac
+        done
+    }
+
+    # $1 = not_started or not_stopped, $2 = seconds. Whatever did not get there is left in $missing
+    wait_state() {
+        local i
+        for (( i = 0; i <= $2; i++ )); do
+            missing=$("$1")
+            if [[ -z $missing ]]; then return 0; fi
+            sleep 1
+        done
+        return 1
+    }
+
+    # No data is touched while a container is still stopping
+    stop_and_wait() {
+        take_expected
+        control stop
+        if ! wait_state not_stopped 30; then
+            event ERROR "It did not finish stopping: $missing; not touching anything. If it says stopping, start will not bring it up and it has to be recreated."
+            exit 1
+        fi
+    }
+
+    bring_up() {
+        local recreated=no
+        missing=""
+        if [[ $type == compose && $with_config == yes ]] && exists; then
+            podman ps -a --filter "label=com.docker.compose.project=$group" --format '{{.ID}}' \
+                | xargs podman rm > /dev/null
+            recreated=yes
+        fi
+        if [[ $type == compose ]] && ! exists; then
+            recreated=yes
+            control up -d
+        elif [[ $type == standalone ]] && ! exists; then
+            event WARN "$group does not exist on this server: its data is already in place, but the container has to be created by hand"
+            return 1
+        else
+            control start
+        fi
+        # A container that crashes on startup still gets a "good" exit from start
+        sleep 3
+        # Recreated or on a new server: the names may differ, so the ones that exist are checked
+        if [[ $recreated == yes ]] || (( ${#expected[@]} == 0 )); then
+            take_all
+        fi
+        # Only for freshly created ones: an old one that did not start also shows "exited 0"
+        tolerate_exit=$recreated
+        if (( ${#expected[@]} == 0 )); then
+            missing="no containers"
+            return 1
+        fi
+        wait_state not_started 20
+    }
+
+    # What was already there is set aside under its previous name, never deleted.
+    # h_* remembers every thing set aside or created (to put it back if something fails).
+    h_type=() h_path=() h_before=()
+    set_aside() {
+        local p before mp_v mp_a
+        if [[ $i_type == volume ]]; then
+            if podman volume exists "$i_origin"; then
+                before=$i_origin.before_restore_$stamp
+                mp_v=$(mount_dir "$i_origin")
+                podman volume create "$before" > /dev/null
+                # Recorded BEFORE moving: if it is cut halfway, the rollback puts back
+                # what did get moved (without deleting what stayed)
+                h_type+=(volume_moving) h_path+=("$i_origin") h_before+=("$before")
+                mp_a=$(mount_dir "$before")
+                # Same disk: moving is instant even for many GB
+                podman unshare bash -ec 'shopt -s dotglob nullglob
+                    chown --reference="$1" -- "$2"; chmod --reference="$1" -- "$2"
+                    for f in "$1"/*; do mv -- "$f" "$2"/; done' _ "$mp_v" "$mp_a"
+                h_type[-1]=volume
+                result before "volume $before"
+            else
+                podman volume create "$i_origin" > /dev/null
+                h_type+=(new_volume) h_path+=("$i_origin") h_before+=("")
+            fi
+            return 0
+        fi
+        mkdir -p -- "$i_restore"
+        paths_item
+        for p in "${paths[@]}"; do
+            # An empty folder (e.g. the one created with sudo) is used as it is
+            if [[ -z $i_members ]] && is_empty "$p"; then
+                h_type+=(empty_path) h_path+=("$p") h_before+=("")
+                continue
+            fi
+            if [[ -z $i_members ]] && moves_to_home "$p"; then
+                before=$(before_in_home "$p")
+                podman unshare mkdir -p -- "$before"
+                # Like the volumes: recorded before moving so the rollback puts back
+                # what got moved
+                h_type+=(content_moving) h_path+=("$p") h_before+=("$before")
+                podman unshare bash -ec 'shopt -s dotglob nullglob
+                    chown --reference="$1" -- "$2"; chmod --reference="$1" -- "$2"
+                    for f in "$1"/*; do mv -- "$f" "$2"/; done' _ "$p" "$before"
+                h_type[-1]=content
+                result before "$i_type $before"
+            elif [[ -e $p || -L $p ]]; then
+                podman unshare mv -T -- "$p" "$p.before_restore_$stamp"
+                h_type+=(path) h_path+=("$p") h_before+=("$p.before_restore_$stamp")
+                result before "$i_type $p.before_restore_$stamp"
+            else
+                h_type+=(new_path) h_path+=("$p") h_before+=("")
+            fi
+        done
+    }
+
+    # Containers that do not belong to it are stopped and renamed (not removed). It goes
+    # before moving data: they may be using the same volumes.
+    set_aside_foreign() {
+        local line n
+        for line in "${foreign_list[@]}"; do
+            n=${line%% *}
+            # Recorded BEFORE stopping it: if something fails, the rollback puts it back and starts it
+            if [[ $(podman inspect -f '{{.State.Running}}' "$n") == true ]]; then
+                h_type+=(container_running)
+                result foreign_running "$n"
+            else
+                h_type+=(container)
+            fi
+            h_path+=("$n") h_before+=("$n.before_restore_$stamp")
+            podman stop "$n" > /dev/null
+            podman rename "$n" "$n.before_restore_$stamp"
+            result before "container $n.before_restore_$stamp"
+            event INFO "Set $n aside (it did not belong to $group) as $n.before_restore_$stamp"
+        done
+    }
+
+    extract() {
+        local dest=$i_restore t0 t1 every
+        local -a ms=() tar_cmd
+        if [[ $i_type == volume ]]; then
+            dest=$(mount_dir "$i_origin")
+        fi
+        if [[ -n $i_members ]]; then IFS=, read -ra ms <<< "$i_members"; fi
+        every=$(( i_bytes / 10240 / 200 + 1 ))
+        event EXTRACTING "$i_bytes" "$i_type" "$i_origin"
+        now t0
+        # podman unshare = write as "root of the containers": the owners
+        # (MySQL, Postgres...) stay as they were
+        tar_cmd=(podman unshare tar --numeric-owner -xpf - -C "$dest" --checkpoint="$every"
+                 --checkpoint-action='echo=@@PROG %{}T' "${ms[@]}")
+        zstd -dc -- "$files/$i_file" | "${tar_cmd[@]}"
+        now t1
+        event EXTRACTED $(( t1 - t0 ))
+    }
+
+    # Puts back, in reverse order, everything set_aside() moved or created. It only touches the
+    # paths and volumes of the items (already validated on this side). Returns 1 if something could not be done.
+    undo_done() {
+        local i rc=0 mp_v mp_a erase
+        for (( i = ${#h_type[@]} - 1; i >= 0; i-- )); do
+            event REVERTING "${h_path[i]}"
+            case ${h_type[i]} in
+                volume|volume_moving)
+                    # Halfway through setting aside, what is still in the volume is original: it is not deleted
+                    erase=yes
+                    if [[ ${h_type[i]} == volume_moving ]]; then erase=no; fi
+                    mp_v=$(mount_dir "${h_path[i]}") &&
+                    mp_a=$(mount_dir "${h_before[i]}") &&
+                    podman unshare bash -ec 'shopt -s dotglob nullglob
+                        if [[ $3 == yes ]]; then rm -rf -- "$1"/*; fi
+                        for f in "$2"/*; do mv -n -- "$f" "$1"/; done
+                        chown --reference="$2" -- "$1"; chmod --reference="$2" -- "$1"' _ "$mp_v" "$mp_a" "$erase" &&
+                    podman volume rm "${h_before[i]}" > /dev/null
+                    ;;
+                new_volume) podman volume rm -f "${h_path[i]}" > /dev/null ;;
+                path)          podman unshare rm -rf -- "${h_path[i]}" && podman unshare mv -T -- "${h_before[i]}" "${h_path[i]}" ;;
+                new_path)    podman unshare rm -rf -- "${h_path[i]}" ;;
+                empty_path)    podman unshare bash -ec 'shopt -s dotglob nullglob; rm -rf -- "$1"/*' _ "${h_path[i]}" ;;
+                # The content comes back from ~/.before_restore and the folders left
+                # empty there are removed (never going above ~/.before_restore)
+                content|content_moving)
+                    erase=yes
+                    if [[ ${h_type[i]} == content_moving ]]; then erase=no; fi
+                    podman unshare bash -ec 'shopt -s dotglob nullglob
+                        if [[ $3 == yes ]]; then rm -rf -- "$1"/*; fi
+                        for f in "$2"/*; do mv -n -- "$f" "$1"/; done
+                        d=$2
+                        while [[ $d == "$4"/* ]] && rmdir -- "$d" 2>/dev/null; do d=${d%/*}; done
+                        [[ ! -e $2 ]]' _ "${h_path[i]}" "${h_before[i]}" "$erase" "$HOME/.before_restore"
+                    ;;
+                # They were set aside first: they come back last, with their data already back
+                container|container_running)
+                    if podman container exists "${h_before[i]}"; then
+                        podman rename "${h_before[i]}" "${h_path[i]}"
+                    fi &&
+                    # Without channels 5, 6 and 9 (see control): the container would keep them open
+                    if [[ ${h_type[i]} == container_running ]]; then
+                        podman start "${h_path[i]}" > /dev/null 5>&- 6>&- 9>&-
+                    fi
+                    ;;
+            esac || rc=1
+        done
+        return "$rc"
+    }
+
+    # Runs if restore() dies halfway (error, Ctrl+C): never leave half-written data
+    undo() {
+        trap - EXIT ERR
+        set +e
+        # What was there before is started with its same containers
+        with_config=no
+        event WARN "Something failed halfway; putting $group back the way it was"
+        local rc=0
+        undo_done || rc=1
+        if [[ $was_running == yes ]] && ! bring_up; then rc=1; fi
+        if (( rc != 0 )); then
+            event CRITICAL "Could not leave $group the way it was${missing:+: $missing}. Check *.before_restore_$stamp by hand"
+            exit 4
+        fi
+        event INFO "It failed, but everything was left the way it was"
+        exit 2
+    }
+
+    # No "local": the emergency trap runs after the function returns
+    was_running=no
+
+    restore() {
+        local item t_stopped t1
+        exec 9> "$lock"
+        if ! flock -n 9; then
+            event ERROR "Another backup or restore is working with $group; not touching it"
+            exit 1
+        fi
+        if foreign_compose; then
+            event ERROR "$group is a compose that I did not recognize in the backup; not touching it"
+            exit 1
+        fi
+        # Looked up again here (the earlier check is not trusted): it may have changed
+        mapfile -t foreign_list < <(foreign)
+        if (( ${#foreign_list[@]} > 0 )) && [[ $set_aside_foreign != yes ]]; then
+            event ERROR "There are containers with the names of $group that do not belong to it; not touching anything"
+            exit 1
+        fi
+
+        now t_stopped
+        if [[ -n $(running) ]]; then
+            was_running=yes
+            trap undo EXIT
+            stop_and_wait
+            event STOPPED
+        else
+            event ALREADY_STOPPED
+        fi
+
+        trap undo EXIT
+        set_aside_foreign
+        for item in "${items[@]}"; do
+            read_item "$item"
+            if [[ $i_type == config ]]; then with_config=yes; fi
+            set_aside
+            extract
+        done
+        trap - EXIT
+
+        if ! bring_up; then
+            event CRITICAL "$group was restored but did NOT start${missing:+: $missing}. What was there before is still in *.before_restore_$stamp"
+            exit 3
+        fi
+        now t1
+        result stopped $(( t1 - t_stopped ))
+        event STARTED $(( t1 - t_stopped ))
+    }
+
+    # Swaps what was restored for what was left in *.before_restore_<stamp> and starts it
+    revert() {
+        local item p n had_foreign=no
+        local -a xs=()
+        exec 9> "$lock"
+        if ! flock -n 9; then
+            event ERROR "Another backup or restore is working with $group; not touching it"
+            exit 1
+        fi
+        if [[ -n $(running) ]]; then
+            stop_and_wait
+            # What came up halfway is not the right list: when reverting, all of them are checked
+            expected=()
+        fi
+        # If containers that did not belong to it were set aside, they are what was there before:
+        # they come back with their name (the restored ones holding it are removed) and the ones
+        # that were running are started. They are recorded first so that they come back last.
+        if [[ -n $names ]]; then IFS=, read -ra xs <<< "$names"; fi
+        for n in "${xs[@]}"; do
+            podman container exists "$n.before_restore_$stamp" || continue
+            had_foreign=yes
+            if [[ ",$started," == *",$n,"* ]]; then h_type+=(container_running); else h_type+=(container); fi
+            h_path+=("$n") h_before+=("$n.before_restore_$stamp")
+        done
+        if [[ $had_foreign == yes ]]; then
+            for n in "${xs[@]}"; do
+                if podman container exists "$n"; then podman rm -f "$n" > /dev/null; fi
+            done
+        fi
+        for item in "${items[@]}"; do
+            read_item "$item"
+            if [[ $i_type == config ]]; then with_config=yes; fi
+            if [[ $i_type == volume ]]; then
+                if podman volume exists "$i_origin.before_restore_$stamp"; then
+                    h_type+=(volume) h_path+=("$i_origin") h_before+=("$i_origin.before_restore_$stamp")
+                else
+                    h_type+=(new_volume) h_path+=("$i_origin") h_before+=("")
+                fi
+                continue
+            fi
+            paths_item
+            for p in "${paths[@]}"; do
+                if [[ -e $p.before_restore_$stamp ]]; then
+                    h_type+=(path) h_path+=("$p") h_before+=("$p.before_restore_$stamp")
+                elif [[ -z $i_members && -d $(before_in_home "$p") ]]; then
+                    h_type+=(content) h_path+=("$p") h_before+=("$(before_in_home "$p")")
+                elif [[ -d $p ]] && ! can_write "$(dirname -- "$p")"; then
+                    # It was the empty folder created with sudo: it is emptied, it cannot be removed
+                    h_type+=(empty_path) h_path+=("$p") h_before+=("")
+                else
+                    h_type+=(new_path) h_path+=("$p") h_before+=("")
+                fi
+            done
+        done
+        if ! undo_done; then
+            event CRITICAL "Could not put everything back. Check *.before_restore_$stamp by hand"
+            exit 4
+        fi
+        if [[ $had_foreign == yes ]]; then
+            sleep 3
+            for n in ${started//,/ }; do
+                if [[ $(podman inspect -f '{{.State.Running}}' "$n") != true ]]; then
+                    event CRITICAL "Put back what was there before, but $n does not start that way either. Start it by hand"
+                    exit 3
+                fi
+            done
+            event INFO "Put back the containers that were there before restoring $group"
+            return 0
+        fi
+        if ! bring_up; then
+            event CRITICAL "Put back what was there before, but $group does not start that way either${missing:+: $missing}. Start it by hand"
+            exit 3
+        fi
+        event INFO "Put $group back the way it was and it is running"
+    }
+
+    case $action in
+        check)   check ;;
+        restore) restore ;;
+        revert)  revert ;;
+        *) event ERROR "Unknown action: $action"; exit 1 ;;
+    esac
+}
+main "$@"
+EOF
+
+# ---------- Prepare each service ----------
+
+# Lists the parts of a service and leaves the chosen indexes in "parts" (Enter = all)
+choose_parts() {
+    local answer i
+    # choose works on "services"
+    local -a services=("${!m_type[@]}")
+    printf '\n  %s%s%s\n' "$c_bold" "$1" "$c_end" >&3
+    for i in "${!m_type[@]}"; do
+        printf '    %d) %-8s %8s  %s\n' $(( i + 1 )) "${m_type[i]}" "$(hsize "${m_bytes[i]}")" "${m_origin[i]}" >&3
+    done
+    ask answer "  Which parts to restore? (Enter = all, e.g. 2): "
+    if [[ -z $answer ]]; then
+        parts=("${!m_type[@]}")
+        return 0
+    fi
+    choose "$answer" || return 1
+    parts=("${result[@]}")
+    if (( ${#parts[@]} == 0 )); then parts=("${!m_type[@]}"); fi
+}
+
+# If the paths belong to another user (/home/old), asks once whether to move them to srv_home
+ask_remap() {
+    local i old answer
+    for i in "${parts[@]}"; do
+        [[ ${m_type[i]} != volume && ${m_origin[i]} =~ ^(/home/[^/]+)/ ]] || continue
+        old=${BASH_REMATCH[1]}
+        [[ $old != "$srv_home" && -z ${remaps[$old]:-} ]] || continue
+        ask answer "  The paths belong to $old and here the user is $srv_home. Move them to $srv_home? [Y/n]: "
+        case ${answer,,} in
+            ""|y|yes) remaps[$old]=yes ;;
+            *)        remaps[$old]=no ;;
+        esac
+    done
+    for old in "${!remaps[@]}"; do
+        if [[ ${remaps[$old]} == yes ]]; then remap_home "$old" "$srv_home"; fi
+    done
+    for i in "${parts[@]}"; do
+        if [[ ${m_type[i]} != volume ]] && ! allowed_path "${m_origin[i]}"; then
+            error "After changing the user, ${m_origin[i]} is not an allowed path"
+            return 1
+        fi
+    done
+}
+
+# Reads, asks and leaves ready everything the server needs for one service (svc_*)
+build_service() {
+    local group=$1 d=$backup_dir/$1 i members item text="" total=0
+    local -a parts
+    read_manifest "$d" || return 1
+    choose_parts "$group" || return 1
+    ask_remap || return 1
+    detect_service "$d" "$group" || return 1
+
+    svc_items[$group]=""
+    for i in "${parts[@]}"; do
+        members=""
+        if [[ $s_type == quadlet && ${m_type[i]} == config && ${m_origin[i]} == */containers/systemd ]]; then
+            members=$s_members
+        fi
+        printf -v item '%s|%s|%s|%s|%s|%s' "${m_type[i]}" "${m_file[i]}" "${m_origin[i]}" \
+            "${m_restore[i]}" "${m_bytes[i]}" "$members"
+        svc_items[$group]+=${svc_items[$group]:+$'\n'}$item
+        total=$(( total + m_bytes[i] ))
+        text+="${text:+, }${m_type[i]} ${m_origin[i]##*/}"
+    done
+    if (( ${#parts[@]} == ${#m_type[@]} )); then text="all"; fi
+    svc_type[$group]=$s_type svc_dir[$group]=$s_dir svc_unit[$group]=$s_unit
+    svc_compose_f[$group]=$s_compose_f svc_image[$group]=$s_image
+    # Backups without a recipe: a Quadlet or a standalone container is named like the service
+    if [[ -z $s_names && $s_type != compose ]]; then s_names=$group; fi
+    svc_names[$group]=$s_names svc_set_aside[$group]=no
+    svc_parts[$group]=$text svc_bytes[$group]=$total
+    svc_files[$group]=$d
+    svc_stamp[$group]=$(date +%Y%m%d_%H%M%S)
+}
+
+# Asks the server what is there today and what will be overwritten. Returns 1 if it cannot be restored.
+check_service() {
+    local group=$1 key value t z r item block="" foreign_txt="" answer
+    local -a it
+    local -A overwrites=()
+    if ! restore_remote check "$group"; then
+        error "Could not check $group on $dest"
+        return 1
+    fi
+
+    printf '\n  %s%s%s (%s) · parts: %s\n' "$c_bold" "$group" "$c_end" "${svc_type[$group]}" "${svc_parts[$group]}" >&3
+    while read -r key value; do
+        case $key in
+            running) svc_running[$group]=$value ;;
+            exists)    svc_exists[$group]=$value ;;
+            overwrite)
+                read -r t z r <<< "$value"
+                overwrites[$r]=1
+                printf '    %s⚠ will be replaced:%s %-8s %s (%s)\n' "$c_yellow" "$c_end" "$t" "$r" "$(hsize "$z")" >&3
+                ;;
+            lacking)     block+="the program $value is missing; " ;;
+            busy)        block+="another backup or restore is working with it; " ;;
+            user) srv_user=$value ;;
+            no_permission)
+                read -r t r <<< "$value"
+                case $t in
+                    set_aside) perm_set_aside[$group]+=$r$'\n'; perm_create[$group]+=$r$'\n' ;;
+                    create)   perm_create[$group]+=$r$'\n' ;;
+                    chown)   perm_chown[$group]+=$r$'\n' ;;
+                esac
+                ;;
+            foreign_compose) block+="on the server it is a compose, but I did not recognize its file in the backup (I would not know how to stop it); " ;;
+            foreign)       foreign_txt+="        ${value%% *}  (${value#* })"$'\n' ;;
+            in_home)
+                printf '    %s  what was there before is kept in %s (the parent folder belongs to root and cannot be renamed)%s\n' \
+                    "$c_dim" "$value" "$c_end" >&3
+                ;;
+            clash)       block+="${value#volume } already exists; " ;;
+            no_space)
+                read -r t z r <<< "$value"
+                block+="it does not fit in $r: it needs $(hsize "$t"), there is $(hsize "$z"); "
+                ;;
+        esac
+    done <<< "$remote_output"
+
+    while IFS='|' read -ra it; do
+        r=${it[2]}
+        if [[ -n ${it[5]:-} ]]; then r="${it[3]}/${it[5]//,/ and }"; fi
+        if [[ -z ${overwrites[$r]:-} ]]; then
+            printf '    + will be created:  %-8s %s\n' "${it[0]}" "$r" >&3
+        fi
+    done <<< "${svc_items[$group]}"
+
+    if [[ ${svc_running[$group]:-no} == yes ]]; then
+        printf '    %sit is running: it is stopped while it is restored%s\n' "$c_dim" "$c_end" >&3
+    fi
+    if [[ ${svc_exists[$group]:-no} == no && ${svc_type[$group]} == standalone ]]; then
+        warn "$group is a standalone container and no longer exists: its data is restored, but it has to be created by hand"
+        if [[ -n ${svc_image[$group]:-} ]]; then
+            warn "  It used the image ${svc_image[$group]}; its full recipe is in ${svc_files[$group]}/CONTAINERS.json"
+        fi
+    fi
+    if [[ -n ${perm_create[$group]:-}${perm_chown[$group]:-} ]]; then
+        pending+=("$group")
+        block+="there are folders that can only be prepared with sudo (listed at the end); "
+    fi
+    # Its names are held by containers that do not belong to it: the decision is up to whoever
+    # restores, seeing where they come from (if the wrong service was picked, this is where it shows)
+    if [[ -n $foreign_txt ]]; then
+        printf '    %s⚠ these containers have the names of %s, but do not belong to it:%s\n%s' \
+            "$c_yellow" "$group" "$c_end" "$foreign_txt" >&3
+        if [[ -z $block ]]; then
+            ask answer "    Is it the same service? I will stop them and set them aside as *.before_restore_<date> [y/N]: "
+            case ${answer,,} in
+                y|yes) svc_set_aside[$group]=yes ;;
+                *)     block+="its names are used by containers that do not belong to it (I did not touch them); " ;;
+            esac
+        fi
+    fi
+    if [[ -n $block ]]; then
+        error "$group cannot be restored: ${block%; }"
+        return 1
+    fi
+}
+
+# ---------- Upload the backup to the server (SSH only) ----------
+
+# Temporary folder on disk (not in RAM: /tmp is often tmpfs) to upload the files to
+prepare_tmp() {
+    local info key value rsync_srv=no
+    info=$(on_server bash -s <<'TEMPORARY'
+set -euo pipefail
+for d in /var/tmp /tmp; do
+    [[ $(findmnt -no FSTYPE -T "$d") != tmpfs ]] || continue
+    t=$(mktemp -d "$d/.restore_XXXXXXXX")
+    echo "tmp $t"
+    echo "rsync $(command -v rsync > /dev/null && echo yes || echo no)"
+    exit 0
+done
+echo "Neither /tmp nor /var/tmp is on disk (both are in RAM)" >&2
+exit 1
+TEMPORARY
+) || return 1
+    while read -r key value; do
+        case $key in
+            tmp)   remote_tmp=$value ;;
+            rsync) rsync_srv=$value ;;
+        esac
+    done <<< "$info"
+    # This folder is removed with rm -rf: make sure it is exactly what we expect
+    if [[ ! $remote_tmp =~ ^/(var/)?tmp/\.restore_[A-Za-z0-9]{8}$ ]]; then
+        remote_tmp=""
+        error "Unexpected temporary folder on the server"
+        return 1
+    fi
+    if [[ $rsync_srv == yes ]] && command -v rsync > /dev/null; then
+        method=rsync
+    else
+        method=scp
+        warn "rsync is not on both machines: using scp (slower and cannot resume)"
+    fi
+}
+
+# Uploads only the files of the chosen parts (plus the manifest and the checksums)
+# and verifies them again over there. Done while the service is still running.
+upload() {
+    local group=$1 d=$backup_dir/$1 item a size=0 free t0 t1 srv_dest
+    local -a it files=(MANIFEST.tsv SHA256SUMS)
+    while IFS='|' read -ra it; do files+=("${it[1]}"); done <<< "${svc_items[$group]}"
+    for a in "${files[@]}"; do size=$(( size + $(stat -c %s -- "$d/$a") )); done
+
+    srv_dest=$remote_tmp/$group
+    free=$(on_server "mkdir -p -- $(printf '%q' "$srv_dest")/config $(printf '%q' "$srv_dest")/volumes && df -B1 --output=avail -- $(printf '%q' "$remote_tmp") | tail -n 1") || {
+        error "$group: could not prepare the temporary folder on the server"
+        return 1
+    }
+    free=${free//[[:space:]]/}
+    if (( size > free )); then
+        error "$group does not fit in ${remote_tmp%/*} on the server: it needs $(hsize "$size"), there is $(hsize "$free")"
+        return 1
+    fi
+
+    message 3 "$c_dim" "↑" "Uploading $(hsize "$size") ($method)"
+    now t0
+    # Called inside an "if": set -e does not apply here, each step is checked by hand
+    if [[ $method == rsync ]]; then
+        if ! printf '%s\n' "${files[@]}" | rsync -rt --partial --files-from=- -e "ssh ${ssh_opts[*]}" -- "$d/" "$dest:$srv_dest/"; then
+            error "$group: the upload failed"
+            return 1
+        fi
+    else
+        for a in "${files[@]}"; do
+            if ! scp -q "${ssh_opts[@]}" -- "$d/$a" "$dest:$srv_dest/$a"; then
+                error "$group: the upload of $a failed"
+                return 1
+            fi
+        done
+    fi
+    # Exactly the uploaded ones are verified (if one were missing, sha256sum -c flags it)
+    if ! awk 'NR == FNR { want[$0] = 1; next } want[$2]' <(printf '%s\n' "${files[@]}") "$d/SHA256SUMS" \
+        | on_server "cd -- $(printf '%q' "$srv_dest") && sha256sum -c --quiet - >&2"; then
+        error "$group: the files arrived damaged on the server"
+        return 1
+    fi
+    now t1
+    success "Uploaded and verified · $(hsize "$size") in $(duration $(( t1 - t0 ))) ($(speed "$size" $(( t1 - t0 ))))"
+    svc_files[$group]=$srv_dest
+}
+
+delete_uploaded() {
+    [[ $use_ssh == yes && -n $remote_tmp ]] || return 0
+    on_server "rm -rf -- $(printf '%q' "$remote_tmp/$1")" \
+        || warn "$1: could not delete its temporary copy on the server"
+}
+
+# Like a launcher asking for the missing pieces: which folders to prepare with sudo, per
+# service, and which numbers to choose when running the script again
+show_missing_permissions() {
+    local g r n pick="" names="" me=${srv_user:-$USER} q line
+    local -a create=() owner=() lines=()
+    (( ${#pending[@]} > 0 )) || return 0
+    for g in "${pending[@]}"; do
+        lines+=("    $g")
+        while IFS= read -r r; do
+            [[ -n $r ]] || continue
+            if [[ $'\n'${perm_set_aside[$g]:-} == *$'\n'"$r"$'\n'* ]]; then
+                lines+=("        $r   (it has data and the parent folder belongs to root: it has to be set aside)")
+            else
+                lines+=("        $r   (it does not exist and the parent folder belongs to root: it has to be created)")
+            fi
+            q=$(printf '%q' "$r")
+            create+=("$q") owner+=("$q")
+        done <<< "${perm_create[$g]:-}"
+        while IFS= read -r r; do
+            [[ -n $r ]] || continue
+            lines+=("        $r   (it exists but is not yours)")
+            owner+=("$(printf '%q' "$r")")
+        done <<< "${perm_chown[$g]:-}"
+        for n in "${!services[@]}"; do
+            if [[ ${services[n]} == "$g" ]]; then pick+="$(( n + 1 )) "; fi
+        done
+        names+="${names:+, }$g"
+    done
+    lines+=("" "  1. Prepare them (it asks for your password):")
+    for g in "${pending[@]}"; do
+        while IFS= read -r r; do
+            [[ -n $r ]] || continue
+            # It has data and the parent folder belongs to root: it is set aside by hand
+            lines+=("        sudo mv $(printf '%q' "$r") $(printf '%q' "$r.before_restore_manual")")
+        done <<< "${perm_set_aside[$g]:-}"
+    done
+    if (( ${#create[@]} > 0 )); then lines+=("        sudo mkdir -p ${create[*]}"); fi
+    lines+=("        sudo chown $me: ${owner[*]}")
+    lines+=("  2. Run the script again and choose: ${pick% }   ($names)")
+
+    printf '\n%s⚠ These services could not be restored: there are folders that can only be prepared with sudo%s\n\n' \
+        "$c_yellow" "$c_end" >&3
+    printf '%s\n' "${lines[@]}" >&3
+    raw ""
+    raw "⚠ These services could not be restored: there are folders that can only be prepared with sudo"
+    for line in "${lines[@]}"; do raw "$line"; done
+}
+
+# ---------- Restore ----------
+
+# Server exit codes: 0 = restored and running, 1 = failed without touching anything,
+# 2 = failed and was left the way it was, 3 = restored but did NOT start (what was there
+# before is still set aside), 4 = failed and could not be left the way it was.
+restore_service() {
+    local group=$1 rc=0 key value t0 t1
+    now t0
+    if ! read_manifest "$backup_dir/$group" || ! verify_sums "$backup_dir/$group"; then
+        r_state[$group]="damaged backup, not touched"
+        failed+=("$group")
+        return 0
+    fi
+    info "Backup verified"
+    if [[ $use_ssh == yes ]] && ! upload "$group"; then
+        r_state[$group]="upload failed, not touched"
+        failed+=("$group")
+        delete_uploaded "$group"
+        return 0
+    fi
+
+    restore_remote restore "$group" || rc=$?
+    delete_uploaded "$group"
+    while read -r key value; do
+        case $key in
+            before)   r_before[$group]+=$value$'\n' ;;
+            stopped) r_stopped[$group]=$value ;;
+            foreign_running) r_started[$group]+=${r_started[$group]:+,}$value ;;
+        esac
+    done <<< "$remote_output"
+    now t1
+    r_time[$group]=$(( t1 - t0 ))
+
+    case $rc in
+        0)
+            r_state[$group]=OK
+            success "$group restored and running"
+            ;;
+        2)
+            r_state[$group]="failed, left the way it was"
+            failed+=("$group")
+            ;;
+        3)
+            r_state[$group]="restored, but did NOT START"
+            ask_revert "$group"
+            ;;
+        4)
+            r_state[$group]="failed and was NOT left the way it was"
+            critical+=("$group")
+            error "Do NOT delete the *.before_restore_${svc_stamp[$group]} of $group: they may be the only good thing left"
+            ;;
+        *)
+            r_state[$group]="failed (code $rc)"
+            failed+=("$group")
+            error "$group failed (code $rc)"
+            ;;
+    esac
+}
+
+# What was restored does not start: offer to put back what was there before (which may also be the broken one)
+ask_revert() {
+    local group=$1 answer rc=0
+    ask answer "Put $group back the way it was before restoring? [y/N]: "
+    if [[ ${answer,,} != y && ${answer,,} != yes ]]; then
+        critical+=("$group")
+        raw ""
+        raw "To put $group back by hand: stop it and swap each restored part for its *.before_restore_${svc_stamp[$group]}"
+        return 0
+    fi
+    restore_remote revert "$group" || rc=$?
+    case $rc in
+        0)
+            r_state[$group]="did not start; put back the way it was"
+            r_before[$group]=""
+            failed+=("$group")
+            ;;
+        3)
+            r_state[$group]="put back, but does NOT START"
+            r_before[$group]=""
+            critical+=("$group")
+            ;;
+        *)
+            r_state[$group]="did not start and could not be put back"
+            critical+=("$group")
+            ;;
+    esac
+}
+
+# What was set aside, with the command to delete it once everything has been checked to work
+show_copies() {
+    local group t r
+    local -a lines=()
+    for group in "${restorable[@]}"; do
+        # After a rollback they no longer exist, and if the rollback failed they may be the only good thing left
+        [[ ${r_state[$group]:-} == OK || ${r_state[$group]:-} == "restored, but did NOT START" ]] || continue
+        while read -r t r; do
+            [[ -n $r ]] || continue
+            if [[ $t == volume ]]; then
+                lines+=("podman volume rm $(printf '%q' "$r")")
+            elif [[ $t == container ]]; then
+                lines+=("podman rm $(printf '%q' "$r")")
+            else
+                lines+=("podman unshare rm -rf -- $(printf '%q' "$r")")
+            fi
+        done <<< "${r_before[$group]:-}"
+    done
+    (( ${#lines[@]} > 0 )) || return 0
+    echo >&3
+    info "What was there before was set aside. Once you have checked that everything works, delete it with:"
+    printf '    %s\n' "${lines[@]}" >&3
+    raw ""
+    for t in "${lines[@]}"; do raw "  $t"; done
+}
+
+# ---------- Report ----------
+
+restore_write_header() {
+    local group old
+    raw "════════════════ Podman services restore ════════════════"
+    raw "Started:         $(date '+%F %T')"
+    raw "Local machine:   ${HOSTNAME:-?} ($(id -un))"
+    if [[ $use_ssh == yes ]]; then
+        raw "Server:          $dest, port $port"
+    else
+        raw "Server:          this machine"
+    fi
+    raw "Backup:          $backup_dir"
+    for group in "${restorable[@]}"; do
+        raw "Service:         $group (${svc_type[$group]}) · parts: ${svc_parts[$group]} · $(hsize "${svc_bytes[$group]}")"
+    done
+    for old in "${!remaps[@]}"; do
+        raw "Path change:     $old → $srv_home (${remaps[$old]})"
+    done
+    if [[ $use_ssh == yes ]]; then raw "Transfer:        $method"; fi
+}
+
+restore_show_summary() {
+    local g row
+    local -a rows=()
+    printf -v row '%-22s %-22s %8s %9s %9s  %s' Service Parts Data Stopped Time State
+    rows+=("$row")
+    for g in "${restorable[@]}"; do
+        printf -v row '%-22s %-22s %8s %9s %9s  %s' "$g" "${svc_parts[$g]:0:22}" \
+            "$(hsize "${svc_bytes[$g]}")" \
+            "$( [[ -n ${r_stopped[$g]:-} ]] && duration "${r_stopped[$g]}" || echo -)" \
+            "$( [[ -n ${r_time[$g]:-} ]] && duration "${r_time[$g]}" || echo -)" \
+            "${r_state[$g]:-not started}"
+        rows+=("$row")
+    done
+    printf '\n%s%s%s\n' "$c_bold" "${rows[0]}" "$c_end" >&3
+    printf '%s\n' "${rows[@]:1}" >&3
+    raw ""
+    raw "════════════════ Summary ════════════════"
+    for row in "${rows[@]}"; do raw "$row"; done
+}
+
+# ---------- Cleanup ----------
+
+restore_on_exit() {
+    local rc=$?
+    if [[ -n $remote_tmp ]]; then
+        on_server "rm -rf -- $(printf '%q' "$remote_tmp")" \
+            || warn "Could not delete $remote_tmp on the server; delete it by hand"
+    fi
+    if [[ -n $log && $finished == no ]]; then
+        raw ""
+        to_log "The script ended early (code $rc)"
+    fi
+    if [[ -n $ctl_dir ]]; then
+        ssh "${ssh_opts[@]}" -O exit "$dest" 2>/dev/null || true
+        rm -rf -- "$ctl_dir"
+    fi
+    if [[ -n $capture_pid ]]; then
+        exec 2>&4
+        wait "$capture_pid" 2>/dev/null || true
+    fi
+}
+
+# ---------- cbr restore ----------
+
+cmd_restore() {
+    local answer group confirm i n end
+    local -a chosen ready=()
+    if [[ $DRY_RUN != yes && $DRY_RUN != no ]]; then
+        echo "DRY_RUN must be 'yes' or 'no'" >&2
+        exit 1
+    fi
+
+    ask_place "Restore on another server (use SSH)?"
+    trap restore_on_exit EXIT
+    trap 'exit 130' INT TERM
+    connect
+    # The server's $HOME, not the one here
+    # shellcheck disable=SC2016
+    srv_home=$(on_server 'printf "%s" "$HOME"')
+
+    if [[ -z $path ]]; then ask path "Where is the backup? (e.g. /media/disk/backups): "; fi
+    if [[ -z $path ]]; then
+        echo "No folder was given" >&2
+        exit 1
+    fi
+    path=$(full_path "$path")
+    load_backup "$path" || exit 1
+
+    echo
+    echo "Backup: $backup_dir"
+    for i in "${!services[@]}"; do
+        printf '  %2d) %-20s %s%s%s\n' $(( i + 1 )) "${services[i]}" "$c_dim" \
+            "$(du -sh -- "$backup_dir/${services[i]}" | cut -f1)" "$c_end"
+    done
+    echo
+    if [[ $all == yes ]]; then
+        result=("${services[@]}")
+    elif (( ${#asked_services[@]} > 0 )); then
+        choose_by_name "$backup_dir" "${asked_services[@]}" || exit 2
+    else
+        ask answer "Services to restore (e.g. 1 2 or 'all'): "
+        choose "$answer" || exit 1
+    fi
+    chosen=("${result[@]}")
+    if (( ${#chosen[@]} == 0 )); then
+        echo "No service was chosen" >&2
+        exit 1
+    fi
+
+    for group in "${chosen[@]}"; do
+        if build_service "$group"; then
+            ready+=("$group")
+        else
+            warn "Skipping $group"
+        fi
+    done
+
+    echo
+    echo "Checking on $dest..."
+    restorable=()
+    for group in "${ready[@]}"; do
+        if check_service "$group"; then restorable+=("$group"); fi
+    done
+    show_missing_permissions
+    echo
+    if (( ${#restorable[@]} == 0 )); then
+        error "No service is left that can be restored"
+        exit 1
+    fi
+
+    if [[ $DRY_RUN == yes ]]; then
+        info "Dry run: this is what it would do (nothing was touched)"
+        for group in "${restorable[@]}"; do
+            info "  $group: stop it if it is running, rename what is marked with ⚠ (also the containers that do not belong to it) to *.before_restore_${svc_stamp[$group]}, extract ${svc_parts[$group]} ($(hsize "${svc_bytes[$group]}")) and start it"
+        done
+        exit 0
+    fi
+
+    echo "These will be restored: ${restorable[*]}"
+    echo "What is marked with ⚠ is not deleted: it is set aside (*.before_restore_<date> or ~/.before_restore)."
+    ask confirm "To continue type 'restore': "
+    if [[ $confirm != restore ]]; then
+        echo "Cancelled."
+        exit 0
+    fi
+
+    # The backup may be on a read-only USB drive: then the log goes to the home folder
+    if [[ -w $backup_dir ]]; then log=$backup_dir/restore_$(date +%F_%H%M%S).log
+    else log=$HOME/restore_$(date +%F_%H%M%S).log
+    fi
+    : > "$log"
+    exec 2> >(capture_stderr)
+    capture_pid=$!
+    now t_start
+    if [[ $use_ssh == yes ]]; then prepare_tmp || exit 1; fi
+    restore_write_header
+
+    n=0
+    for group in "${restorable[@]}"; do
+        if [[ $cancelled == yes ]]; then
+            r_state[$group]="cancelled, not touched"
+            failed+=("$group")
+            continue
+        fi
+        n=$(( n + 1 ))
+        title "[$n/${#restorable[@]}] $group"
+        restore_service "$group"
+    done
+
+    now end
+    finished=yes
+    restore_show_summary
+    show_copies
+    show_missing_permissions
+    raw ""
+    info "Total time: $(duration $(( end - t_start )))"
+    info "Details: $log"
+    if (( ${#critical[@]} > 0 )); then
+        error "ATTENTION: restored but did NOT start: ${critical[*]}"
+    fi
+    if (( ${#failed[@]} > 0 )); then
+        error "Finished with errors in: ${failed[*]}"
+    fi
+    if (( ${#critical[@]} + ${#failed[@]} > 0 )); then
+        exit 1
+    fi
+    success "All done"
+}
+
+# ---------- cbr list, verify and prune ----------
+
+# Leaves in "path" the folder given to list, verify or prune
+need_folder() {
+    if [[ -z $path ]]; then usage_error "Which folder? For example: cbr $command /media/disk/backups"; fi
+    path=$(full_path "$path")
+    if [[ ! -d $path ]]; then
+        echo "The folder $path does not exist" >&2
+        exit 1
+    fi
+}
+
+cmd_list() {
+    local d
+    need_folder
+    find_backups "$path"
+    if (( ${#all_backups[@]} == 0 )); then
+        echo "No backups found in $path" >&2
+        exit 1
+    fi
+    for d in "${all_backups[@]}"; do printf '%s\n' "$(backup_line "$d")"; done
+}
+
+cmd_verify() {
+    local d s name total=0 bad=0
+    local -a folders=() to_check=()
+    need_folder
+    if [[ -f $path/MANIFEST.tsv ]]; then
+        to_check=("$path")
+    else
+        find_backups "$path"
+        folders=("${all_backups[@]}")
+        if (( ${#folders[@]} == 0 )); then folders=("$path"); fi
+        for d in "${folders[@]}"; do
+            for s in "$d"/*/; do
+                if [[ -d $s ]]; then to_check+=("${s%/}"); fi
+            done
+        done
+    fi
+    if (( ${#to_check[@]} == 0 )); then
+        echo "No backups found in $path" >&2
+        exit 1
+    fi
+    for s in "${to_check[@]}"; do
+        total=$(( total + 1 ))
+        d=${s%/*}
+        name=${d##*/}/${s##*/}
+        if read_manifest "$s" && verify_sums "$s"; then
+            success "$name"
+        else
+            bad=$(( bad + 1 ))
+            error "$name is damaged or incomplete: it cannot be restored"
+        fi
+    done
+    if (( bad > 0 )); then
+        error "$bad of $total cannot be restored"
+        exit 1
+    fi
+    success "All fine: $total checked"
+}
+
+cmd_prune() {
+    if [[ $yes == yes && -z $keep_last ]]; then
+        usage_error "With --yes say how many to keep, for example: --keep 3"
+    fi
+    keep_last=${keep_last:-${KEEP_LAST:-3}}
+    if [[ ! $keep_last =~ ^[1-9][0-9]{0,2}$ ]]; then usage_error "--keep: expected a number, 1 or higher"; fi
+    need_folder
+    find_old_backups "$path" "$keep_last"
+    if (( ${#old_backups[@]} == 0 )); then
+        info "Nothing to delete: each service keeps its $keep_last newest backups"
+        return 0
+    fi
+    show_old_backups "$path" "$keep_last"
+    if [[ $yes == no ]] && ! ask_delete_old; then return 0; fi
+    delete_old_backups
+}
+
+# ---------- Start ----------
+
+main() {
+    case ${1:-} in
+        ""|-h|--help|help) usage ;;
+        backup|restore|list|verify|prune)
+            command=$1
+            shift
+            parse_options "$@"
+            "cmd_$command"
+            ;;
+        *) usage_error "Unknown command: $1" ;;
+    esac
+}
+
+# When sourced (tests) only the functions are loaded
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    main "$@"
+fi

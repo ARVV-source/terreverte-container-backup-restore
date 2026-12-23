@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Check the scripts with shellcheck
-        run: shellcheck VolumeBackup.sh VolumeRestore.sh tests/tests.sh
+        run: shellcheck cbr VolumeBackup.sh VolumeRestore.sh tests/tests.sh
 
       - name: Prepare rootless Podman
         run: |

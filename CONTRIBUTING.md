@@ -19,14 +19,14 @@ Open an issue first to talk about it. Small fixes can go straight to a pull requ
 ## Making a change
 
 1. Fork the repo and create a branch.
-2. Keep each script a single file with no setup: that is the main idea of the project.
+2. Keep `cbr` a single file with no setup: that is the main idea of the project.
 3. Run the checks below. Both must pass.
 4. One change per pull request. If it fixes a bug, add a test that fails without the fix.
 
 ## Checks
 
 ```bash
-shellcheck VolumeBackup.sh VolumeRestore.sh tests/tests.sh
+shellcheck cbr VolumeBackup.sh VolumeRestore.sh tests/tests.sh
 bash tests/tests.sh
 ```
 
