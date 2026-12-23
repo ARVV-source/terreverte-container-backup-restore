@@ -91,6 +91,7 @@ Backs up and restores rootless Podman services, on this machine or on a server o
   cbr prune       delete old backups
 
 "cbr COMMAND --help" shows the options of each one.
+In a terminal, "cbr" on its own opens a menu.
 EOF
             ;;
     esac
@@ -103,6 +104,10 @@ DRY_RUN=${DRY_RUN:-no}
 # Options
 command="" use_ssh=no dest="" port="" path="" all=no yes=no allow_shared=no keep_last=""
 asked_services=() asked_restart=()
+
+# Menu
+in_menu=no saved_place="" saved_server="" saved_port="" saved_folder="" picked=0
+menu_options=() menu_marks=()
 
 # Shared by backup and restore
 log="" ctl_dir="" remote_tmp="" capture_pid="" finished=no method=local
@@ -361,6 +366,8 @@ connect() {
         dest="this machine" ssh_opts=()
         return 0
     fi
+    # The menu connects first, to show what is there
+    if [[ -n $ctl_dir ]]; then return 0; fi
     if [[ -z $dest ]]; then
         ask dest "Enter the user and host as user@server: "
         if [[ -z $dest ]]; then
@@ -1398,9 +1405,9 @@ check_backup_options() {
     fi
 }
 
-# Fills "services" and "containers" and shows them numbered
-show_services() {
-    local list row group cont i
+# Fills "services" and "containers"
+load_services() {
+    local list row group cont
     local -a rows
     list=$(list_containers)
     if [[ -z $list ]]; then
@@ -1408,7 +1415,7 @@ show_services() {
         exit 1
     fi
     mapfile -t rows <<< "$list"
-    services=()
+    services=() containers=()
     for row in "${rows[@]}"; do
         group=${row%% *}
         cont=${row#* }
@@ -1419,6 +1426,10 @@ show_services() {
             containers[$group]+=", $cont"
         fi
     done
+}
+
+show_services() {
+    local group i
     echo
     for i in "${!services[@]}"; do
         group=${services[i]}
@@ -1480,7 +1491,8 @@ cmd_backup() {
             fi
         done
     fi
-    show_services
+    load_services
+    if [[ $in_menu == no ]]; then show_services; fi
     choose_services
 
     if [[ -z $path ]]; then ask path "Folder to store the backups in (e.g. /media/disk/backups): "; fi
@@ -3363,11 +3375,318 @@ cmd_prune() {
     delete_old_backups
 }
 
+# ---------- Menu ----------
+
+# It only collects answers: the work is done by the same commands, in a subshell, so
+# whatever happens there the menu is still here afterwards.
+
+readonly MENU_BACK=77
+
+config_file() { printf '%s' "${XDG_CONFIG_HOME:-$HOME/.config}/cbr/config"; }
+
+# Remembers the last server and folder, never passwords. It is read as text (nothing in
+# it is executed) and what does not look right is ignored.
+load_config() {
+    local line value
+    saved_place="" saved_server="" saved_port="" saved_folder=""
+    [[ -r $(config_file) ]] || return 0
+    while IFS= read -r line; do
+        value=${line#*=}
+        case $line in
+            place=server) saved_place=server ;;
+            server=*) if valid_host "$value"; then saved_server=$value; fi ;;
+            port=*)   if valid_port "$value"; then saved_port=$value; fi ;;
+            folder=*) if [[ $value == /* && $value != *[[:cntrl:]]* ]]; then saved_folder=$value; fi ;;
+        esac
+    done < "$(config_file)"
+}
+
+save_config() {
+    local file tmp
+    file=$(config_file)
+    if ! mkdir -p -- "${file%/*}" || ! tmp=$(mktemp "$file.XXXXXX"); then
+        warn "Could not save $file: the menu will not remember this"
+        return 0
+    fi
+    printf '%s\n' "place=$saved_place" "server=$saved_server" "port=$saved_port" "folder=$saved_folder" > "$tmp"
+    mv -f -- "$tmp" "$file"
+}
+
+show_cursor() { printf '\e[?25h' >&3; }
+
+# Waits for a key and leaves its name in "key"
+read_key() {
+    local char rest=""
+    IFS= read -rsn1 char || return 1
+    # The arrows arrive as three characters; Esc on its own, as one
+    if [[ $char == $'\e' ]]; then IFS= read -rsn2 -t 0.2 rest || true; fi
+    case $char$rest in
+        $'\e[A'|$'\eOA'|k) key=up ;;
+        $'\e[B'|$'\eOB'|j) key=down ;;
+        ""|$'\r')          key=enter ;;
+        " ")               key=space ;;
+        a|A)               key=all ;;
+        q|Q|$'\e')         key=back ;;
+        *)                 key=other ;;
+    esac
+}
+
+# Shows "menu_options" and moves with the arrows. $1 = title, $2 = one or many,
+# $3 = where the arrow starts, $4 = what q does. Leaves the chosen index in "picked" (one)
+# or the marked ones in "menu_marks" (many). Returns 1 to go back.
+menu_select() {
+    local title=$1 how=$2 current=${3:-0} leave=${4:-back} total=${#menu_options[@]}
+    local key hint notice="" line mark i top=0 shown rows width drawn=0 marked rc=0
+    menu_marks=()
+    hint="↑↓ move · Enter choose · q $leave"
+    if [[ $how == many ]]; then hint="↑↓ move · Space mark · a all · Enter go on · q $leave"; fi
+    printf '\e[?25l' >&3
+    while true; do
+        read -r rows width < <(stty size 2> /dev/null) || true
+        if (( ${rows:-0} == 0 || ${width:-0} == 0 )); then rows=24 width=80; fi
+        # If they do not fit, only a part is shown and it moves along with the arrow
+        shown=$(( rows - 6 ))
+        if (( shown < 3 )); then shown=3; fi
+        if (( shown > total )); then shown=$total; fi
+        if (( current < top )); then top=$current; fi
+        if (( current >= top + shown )); then top=$(( current - shown + 1 )); fi
+
+        if (( drawn > 0 )); then printf '\e[%dA\e[J' "$drawn" >&3; fi
+        printf '\n%s%s%s\n' "$c_bold" "${title:0:width-1}" "$c_end" >&3
+        for (( i = top; i < top + shown; i++ )); do
+            mark=""
+            if [[ $how == many ]]; then
+                if [[ -n ${menu_marks[i]:-} ]]; then mark="[x] "; else mark="[ ] "; fi
+            fi
+            if (( i == current )); then
+                line="> $mark${menu_options[i]}"
+                printf '%s%s%s\n' "$c_green" "${line:0:width-1}" "$c_end" >&3
+            else
+                line="  $mark${menu_options[i]}"
+                printf '%s\n' "${line:0:width-1}" >&3
+            fi
+        done
+        line=$hint
+        if (( shown < total )); then line="$(( current + 1 ))/$total · $hint"; fi
+        printf '\n%s%s%s\n' "$c_dim" "${line:0:width-1}" "$c_end" >&3
+        drawn=$(( shown + 4 ))
+        if [[ -n $notice ]]; then
+            printf '%s%s%s\n' "$c_yellow" "$notice" "$c_end" >&3
+            drawn=$(( drawn + 1 )) notice=""
+        fi
+
+        read_key || key=back
+        case $key in
+            up)   current=$(( (current + total - 1) % total )) ;;
+            down) current=$(( (current + 1) % total )) ;;
+            back) rc=1; break ;;
+            space)
+                if [[ -n ${menu_marks[current]:-} ]]; then unset "menu_marks[current]"
+                else menu_marks[current]=yes
+                fi
+                ;;
+            all)
+                marked=${#menu_marks[@]}
+                menu_marks=()
+                if (( marked < total )); then
+                    for (( i = 0; i < total; i++ )); do menu_marks[i]=yes; done
+                fi
+                ;;
+            enter)
+                if [[ $how == one || ${#menu_marks[@]} -gt 0 ]]; then break; fi
+                notice="Mark at least one with Space"
+                ;;
+        esac
+    done
+    printf '\e[%dA\e[J' "$drawn" >&3
+    show_cursor
+    picked=$current
+    return "$rc"
+}
+
+# Asks where to work and connects. $1 = title
+menu_place() {
+    local start=0 text
+    menu_options=("This machine")
+    if [[ -n $saved_server ]]; then
+        text=$saved_server
+        if [[ ${saved_port:-22} != 22 ]]; then text+=" (port $saved_port)"; fi
+        menu_options+=("$text")
+        if [[ $saved_place == server ]]; then start=1; fi
+    fi
+    menu_options+=("Another server (over SSH)")
+    menu_select "$1" one "$start" || exit "$MENU_BACK"
+    if (( picked == 0 )); then
+        use_ssh=no saved_place=""
+    else
+        use_ssh=yes
+        if (( picked == 1 && ${#menu_options[@]} == 3 )); then dest=$saved_server port=${saved_port:-22}; fi
+    fi
+    connect
+    if [[ $use_ssh == yes ]]; then saved_place=server saved_server=$dest saved_port=$port; fi
+    save_config
+    echo "Working on $dest"
+}
+
+# Asks for the folder, with the last one already written. $1 = yes if it must exist
+menu_folder() {
+    # 2>&4 and -e: it can be edited, and Tab completes the path
+    read -erp "Folder of the backups (empty = go back): " -i "$saved_folder" path 2>&4 || path=""
+    if [[ -z $path ]]; then exit "$MENU_BACK"; fi
+    path=$(full_path "$path")
+    if [[ $1 == yes ]]; then need_folder; fi
+    saved_folder=$path
+    save_config
+}
+
+# Shows the same thing written as a command, to put it in a timer or just to learn it
+show_command() {
+    local text
+    printf -v text ' %q' "$@"
+    printf '%sSame as: cbr%s%s\n' "$c_dim" "$text" "$c_end"
+}
+
+# The place as options, for show_command
+place_options() {
+    place_args=(--local)
+    if [[ $use_ssh == yes ]]; then
+        place_args=(--host "$dest")
+        if [[ $port != 22 ]]; then place_args+=(--port "$port"); fi
+    fi
+}
+
+# "backup_2026-01-31_0300" -> "today", "yesterday" or "12 days ago"
+days_ago() {
+    local day days
+    day=$(backup_date "$1")
+    # At noon, so a change of hour does not move it to another day
+    days=$(( ($(date -d "$(date +%F) 12:00" +%s) - $(date -d "${day% *} 12:00" +%s) + 43200) / 86400 ))
+    case $days in
+        0) echo today ;;
+        1) echo yesterday ;;
+        *) echo "$days days ago" ;;
+    esac
+}
+
+# Marks go to "asked_services"
+take_marked_services() {
+    local i
+    asked_services=()
+    for i in "${!menu_marks[@]}"; do asked_services+=("${services[i]}"); done
+}
+
+menu_backup() {
+    local d s line
+    local -a place_args servs
+    local -A last=()
+    trap 'backup_on_exit; show_cursor' EXIT
+    menu_place "Where are the containers?"
+    menu_folder no
+    load_services
+    find_backups "$path"
+    for d in "${all_backups[@]}"; do
+        read -ra servs <<< "${complete_services[$d]}"
+        for s in "${servs[@]}"; do
+            if [[ -z ${last[$s]:-} ]]; then last[$s]=$(days_ago "$d"); fi
+        done
+    done
+    menu_options=()
+    for s in "${services[@]}"; do
+        printf -v line '%-22s last backup: %-14s %s' "$s" "${last[$s]:-never}" "${containers[$s]}"
+        menu_options+=("$line")
+    done
+    menu_select "Which services to back up?" many || exit "$MENU_BACK"
+    take_marked_services
+    place_options
+    show_command backup "${asked_services[@]}" "${place_args[@]}" --to "$path"
+    cmd_backup
+}
+
+menu_restore() {
+    local d s line
+    local -a place_args
+    trap 'restore_on_exit; show_cursor' EXIT
+    menu_place "Where do you want to restore?"
+    menu_folder yes
+    find_backups "$path"
+    if (( ${#all_backups[@]} > 0 )); then
+        menu_options=()
+        for d in "${all_backups[@]}"; do menu_options+=("$(backup_line "$d")"); done
+        menu_select "Which backup?" one || exit "$MENU_BACK"
+        path=${all_backups[picked]}
+    fi
+    # The folder given may also be one backup, or one service of it
+    load_backup "$path" || exit 1
+    if (( ${#services[@]} == 0 )); then
+        error "There are no services that can be restored in $path"
+        exit 1
+    fi
+    menu_options=()
+    for s in "${services[@]}"; do
+        printf -v line '%-22s %s' "$s" "$(du -sh -- "$backup_dir/$s" | cut -f1)"
+        menu_options+=("$line")
+    done
+    menu_select "Which services to restore?" many || exit "$MENU_BACK"
+    take_marked_services
+    path=$backup_dir
+    place_options
+    show_command restore "${asked_services[@]}" "${place_args[@]}" --from "$path"
+    cmd_restore
+}
+
+# list, verify and prune only need the folder
+menu_simple() {
+    menu_folder yes
+    show_command "$command" "$path"
+    "cmd_$command"
+}
+
+cmd_menu() {
+    local rc current=0
+    local -a actions=(backup restore list verify prune)
+    in_menu=yes
+    trap show_cursor EXIT
+    while true; do
+        trap 'exit 130' INT TERM
+        load_config
+        menu_options=("Back up services" "Restore a backup" "List backups"
+                      "Check that backups are not damaged" "Delete old backups" "Quit")
+        menu_select "cbr · container backup and restore" one "$current" quit || return 0
+        current=$picked
+        if (( current == ${#actions[@]} )); then return 0; fi
+        command=${actions[current]}
+
+        # Ctrl+C stops what is running and comes back here
+        trap : INT
+        # Without "||" or "if": inside a condition bash ignores the set -e of the subshell
+        set +e
+        (
+            set -e
+            trap 'exit 130' INT TERM
+            trap show_cursor EXIT
+            case $command in
+                backup|restore) "menu_$command" ;;
+                *)              menu_simple ;;
+            esac
+        )
+        rc=$?
+        set -e
+        trap 'exit 130' INT TERM
+        if (( rc == MENU_BACK )); then continue; fi
+        echo
+        read -rsp "Press Enter to go back to the menu " _ || return 0
+        echo
+    done
+}
+
 # ---------- Start ----------
 
 main() {
     case ${1:-} in
-        ""|-h|--help|help) usage ;;
+        "")
+            if [[ -t 0 && -t 1 && ${TERM:-dumb} != dumb ]]; then cmd_menu; else usage; fi
+            ;;
+        -h|--help|help) usage ;;
         backup|restore|list|verify|prune)
             command=$1
             shift

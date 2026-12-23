@@ -34,6 +34,22 @@ cbr --help
 
 `cbr COMMAND --help` shows the options of each command.
 
+## Menu
+
+Run `cbr` on its own and choose with the arrows:
+
+```text
+Which services to back up?
+> [x] nextcloud              last backup: 3 days ago    nextcloud_app, nextcloud_db
+  [ ] gitea                  last backup: never         gitea
+
+↑↓ move · Space mark · a all · Enter go on · q back
+```
+
+- Before starting, it shows the same thing written as a command, ready for a timer.
+- It remembers the last server and folder in `~/.config/cbr/config`. Never passwords.
+- It asks for the same confirmations as the commands.
+
 `VolumeBackup.sh` and `VolumeRestore.sh`, the two scripts this project used to be, still work
 as shortcuts for `cbr backup` and `cbr restore`. They need the file `cbr` next to them.
 Backups made with them can be restored with `cbr`.

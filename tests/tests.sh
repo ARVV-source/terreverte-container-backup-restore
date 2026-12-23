@@ -1538,6 +1538,159 @@ restore_has_no_yes() {
     assert_equal 2 "$rc" "exit code"
 }
 
+# ---------- cbr: menu ----------
+
+readonly DOWN=$'\e[B' UP=$'\e[A' ENTER=$'\r'
+
+# Runs cbr in a real terminal. The rest are pairs: text to wait
+# for on screen, keys to press then. Leaves the screen in $output and the code in $rc.
+menu() {
+    rc=0
+    output=$(TERM=xterm-256color XDG_CONFIG_HOME=$TMP/config python3 -I -c '
+import fcntl, os, pty, select, struct, sys, termios, time
+cbr, steps = sys.argv[1], sys.argv[2:]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(cbr, [cbr])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", int(os.environ.get("ROWS", 40)), 110, 0, 0))
+screen, seen, end = b"", 0, time.time() + 90
+while time.time() < end:
+    if steps and steps[0].encode() in screen[seen:]:
+        seen = len(screen)
+        time.sleep(0.2)
+        os.write(fd, steps[1].encode())
+        steps = steps[2:]
+    if select.select([fd], [], [], 0.1)[0]:
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        screen += chunk
+else:
+    os.kill(pid, 9)
+    screen += b"\nTIMED OUT waiting for: " + repr(steps[:1]).encode()
+sys.stdout.write(screen.decode(errors="replace"))
+if steps:
+    print("\nNEVER SHOWN:", steps[0])
+sys.stdout.flush()
+code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+sys.exit(99 if steps else code if code >= 0 else 128 - code)
+' "$CBR" "$@") || rc=$?
+    echo "$output"
+}
+
+# Keys to get to rtest in the list of services
+keys_to_rtest() {
+    local n
+    n=$(podman ps -a --format '{{or (index .Labels "com.docker.compose.project") .Names}} {{.Names}}' \
+        | sort | awk '!seen[$1]++ { print $1 }' | grep -nx rtest | cut -d: -f1)
+    while (( --n > 0 )); do printf '%s' "$DOWN"; done
+}
+
+menu_opens_and_quits() {
+    local output rc text
+    menu "Quit" q
+    assert_equal 0 "$rc" "q quits"
+    for text in "Back up services" "Restore a backup" "List backups" "Delete old backups"; do
+        contains "$text" "$output"
+    done
+    contains $'\e[?25h' "$output"
+    menu "Quit" "$UP$ENTER"
+    assert_equal 0 "$rc" "up from the first one goes to the last one, Quit"
+    menu "Quit" $'\x03'
+    assert_equal 130 "$rc" "Ctrl+C"
+    contains $'\e[?25h' "$output"
+}
+
+menu_lists_and_remembers_the_folder() {
+    local output rc
+    fake_backup "$TMP/b/backup_2026-10-01_1000/app"
+    menu "Quit" "$DOWN$DOWN$ENTER" "Folder" "$TMP/b$ENTER" "Press Enter" "$ENTER" "Quit" q
+    assert_equal 0 "$rc" "exit code"
+    contains "2026-10-01 10:00" "$output"
+    contains "cbr list $TMP/b" "$output"
+    # The second time the folder is already written
+    menu "Quit" "$DOWN$DOWN$ENTER" "Folder" "$ENTER" "Press Enter" "$ENTER" "Quit" q
+    contains "2026-10-01 10:00" "$output"
+    assert_equal 600 "$(stat -c %a "$TMP/config/cbr/config")" "only its owner reads it"
+}
+
+# The menu goes on after an error
+menu_survives_an_error() {
+    local output rc
+    menu "Quit" "$DOWN$DOWN$ENTER" "Folder" "$TMP/missing$ENTER" "Press Enter" "$ENTER" "Quit" q
+    assert_equal 0 "$rc" "exit code"
+    contains "does not exist" "$output"
+    if [[ -e $TMP/config/cbr/config ]]; then echo "FAILED: it remembered a folder that does not exist"; exit 1; fi
+}
+
+# It is read as text: nothing in it gets executed, and odd values are ignored
+config_is_only_data() {
+    local output rc
+    mkdir -p "$TMP/config/cbr"
+    # shellcheck disable=SC2016
+    printf '%s\n' 'server=-oProxyCommand=x' 'port=22; touch x' 'folder=$(touch '"$TMP"'/pwned)' 'odd' \
+        > "$TMP/config/cbr/config"
+    menu "Quit" "$ENTER" "Another server" q "Quit" q
+    assert_equal 0 "$rc" "exit code"
+    if [[ $output == *ProxyCommand* ]]; then echo "FAILED: it offered an odd server"; exit 1; fi
+    [[ ! -e $TMP/pwned ]]
+}
+
+menu_backs_up_and_restores() {
+    local output rc
+    prepare_service
+    mkdir "$BACKUPS"
+    # Back up: this machine, folder, mark rtest, confirm
+    menu "Quit" "$ENTER" "Another server" "$ENTER" "Folder" "$BACKUPS$ENTER" \
+        "Space mark" "$(keys_to_rtest) $ENTER" "Continue?" "y$ENTER" "Press Enter" "$ENTER" "Quit" q
+    assert_equal 0 "$rc" "exit code"
+    contains "never" "$output"
+    contains "cbr backup rtest --local --to $BACKUPS" "$output"
+    compgen -G "$BACKUPS/backup_*/rtest/MANIFEST.tsv"
+    assert_equal running "$(state)" "it is back up"
+
+    podman exec rtest_app sh -c 'echo changed > /data/a.txt'
+    menu "Quit" "$DOWN$ENTER" "Another server" "$ENTER" "Folder" "$ENTER" "Which backup" "$ENTER" \
+        "Space mark" "a$ENTER" "Which parts" "$ENTER" "type 'restore'" "restore$ENTER" \
+        "Press Enter" "$ENTER" "Quit" q
+    assert_equal 0 "$rc" "exit code"
+    assert_equal original "$(volume_data)" "restored"
+}
+
+menu_needs_a_mark() {
+    local output rc
+    fake_backup "$TMP/b/backup_2026-10-01_1000/app"
+    menu "Quit" "$DOWN$ENTER" "Another server" "$ENTER" "Folder" "$TMP/b$ENTER" "Which backup" "$ENTER" \
+        "Space mark" "$ENTER" "Mark at least one" q "Quit" q
+    assert_equal 0 "$rc" "exit code"
+}
+
+# With more options than lines, the list moves along with the arrow
+menu_fits_in_a_small_terminal() {
+    local output rc i
+    for i in {10..28}; do fake_backup "$TMP/b/backup_2026-10-${i}_1000/app$i"; done
+    ROWS=12 menu "Quit" "$DOWN$ENTER" "Another server" "$ENTER" "Folder" "$TMP/b$ENTER" \
+        "Which backup" "$UP$ENTER" "Space mark" q "Quit" q
+    assert_equal 0 "$rc" "exit code"
+    contains "[ ] app10" "$output"
+}
+
+menu_reuses_the_connection() {
+    local output rc
+    prepare_service
+    fake_ssh
+    menu "Quit" "$ENTER" "Another server" "$DOWN$ENTER" "user@server" "$USER@localhost$ENTER" "port" "$ENTER" \
+        "Folder" "$BACKUPS$ENTER" "Space mark" "$(keys_to_rtest) $ENTER" "Continue?" "y$ENTER" \
+        "Press Enter" "$ENTER" "Quit" "$ENTER" "$USER@localhost" q "Quit" q
+    assert_equal 0 "$rc" "exit code"
+    compgen -G "$BACKUPS/backup_*/rtest/MANIFEST.tsv"
+    assert_equal 1 "$(grep -c 'Connection OK' <<< "$output")" "it connects once"
+    contains "server=$USER@localhost" "$(< "$TMP/config/cbr/config")"
+}
+
 clean() {
     [[ -n ${KEEP:-} ]] && { echo "Outputs in $TMP"; return; }
     rm -rf -- "$TMP"
@@ -1625,6 +1778,14 @@ run_test prune_asks_first prune_asks_first
 run_test services_can_go_without_option services_can_go_without_option
 run_test restore_with_options restore_with_options
 run_test restore_has_no_yes restore_has_no_yes
+run_test menu_opens_and_quits menu_opens_and_quits
+run_test menu_lists_and_remembers_the_folder menu_lists_and_remembers_the_folder
+run_test menu_survives_an_error menu_survives_an_error
+run_test config_is_only_data config_is_only_data
+run_test menu_backs_up_and_restores menu_backs_up_and_restores
+run_test menu_needs_a_mark menu_needs_a_mark
+run_test menu_fits_in_a_small_terminal menu_fits_in_a_small_terminal
+run_test menu_reuses_the_connection menu_reuses_the_connection
 
 echo
 printf '%d passed, %d failed\n' "$passes" "$failures"
