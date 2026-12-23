@@ -704,26 +704,26 @@ check_bind_at() {
     show_missing_permissions
 }
 
-# On a new machine /opt belongs to root: the folder of the bind cannot be created
+# The parent folder belongs to root (typical: /opt on a new machine): the folder of the bind cannot be created
 permission_create_with_sudo() {
     local output
-    output=$(check_bind_at /opt/rtest_missing)
+    output=$(check_bind_at /var/lib/rtest_missing)
     echo "$output"
     contains "there are folders that can only be prepared with sudo" "$output"
-    contains $'rtest_permissions\n        /opt/rtest_missing' "$output"
-    contains "sudo mkdir -p /opt/rtest_missing" "$output"
-    contains "sudo chown $USER: /opt/rtest_missing" "$output"
+    contains $'rtest_permissions\n        /var/lib/rtest_missing' "$output"
+    contains "sudo mkdir -p /var/lib/rtest_missing" "$output"
+    contains "sudo chown $USER: /var/lib/rtest_missing" "$output"
     contains "choose: 2" "$output"
-    [[ ! -e /opt/rtest_missing ]]
+    [[ ! -e /var/lib/rtest_missing ]]
 }
 
 # It exists and has data, but the parent folder belongs to root: it has to be set aside with sudo
 permission_set_aside_with_sudo() {
     local output
-    output=$(check_bind_at /var/lib/dnf)
+    output=$(check_bind_at /var/lib/systemd)
     echo "$output"
-    contains "sudo mv /var/lib/dnf /var/lib/dnf.before_restore_manual" "$output"
-    contains "sudo mkdir -p /var/lib/dnf" "$output"
+    contains "sudo mv /var/lib/systemd /var/lib/systemd.before_restore_manual" "$output"
+    contains "sudo mkdir -p /var/lib/systemd" "$output"
     contains "choose: 2" "$output"
 }
 
