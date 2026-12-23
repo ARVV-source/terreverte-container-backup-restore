@@ -15,7 +15,8 @@ A "service" is any of these:
 | standalone | a single container created with `podman run` |
 
 Each script is a single file with no configuration: copy it to a USB drive and run it.
-Both are interactive and ask for everything they need.
+Both ask for everything they need. `VolumeBackup.sh` can also run with nobody there, from
+cron or a systemd timer.
 
 ## Requirements
 
@@ -79,7 +80,62 @@ At the end it offers to delete old backups: each service keeps its newest backup
 `CONTAINERS.json` the environment variables of the containers. Keep them on a disk only
 you can read; permissions are lost on exFAT or FAT drives.
 
-### Options
+### Without questions
+
+What you give as an option is not asked:
+
+| Option | Meaning |
+|---|---|
+| `--local` | The containers are on this machine |
+| `--host user@server` | The containers are on that server, over SSH |
+| `--port 22` | SSH port |
+| `--all` | Back up every service |
+| `--service NAME` | Back up this service. Can be repeated |
+| `--restart NAME` | Restart this service when done. Can be repeated |
+| `--to FOLDER` | Folder to store the backups in |
+| `--yes` | Ask nothing. Needs `--local` or `--host`, `--all` or `--service`, and `--to` |
+| `--allow-shared` | With `--yes`, go on even if another running service can change the data while it is copied |
+
+```bash
+./VolumeBackup.sh --host user@server --all --to /media/disk/backups --yes
+```
+
+With `--yes`:
+
+- SSH never asks for a password: it needs a key that works without typing anything.
+- Old backups are listed but never deleted, so keep an eye on the free space.
+- If another running service can write to the same data, nothing is backed up unless you
+  add `--allow-shared`.
+
+The exit code is 0 if everything went well, 1 if something failed and 2 if an option is
+wrong or missing.
+
+To run it every Sunday at 3:00 with a systemd timer, create these two files:
+
+```ini
+# ~/.config/systemd/user/volume-backup.service
+[Service]
+Type=oneshot
+ExecStart=%h/bin/VolumeBackup.sh --local --all --to /media/disk/backups --yes
+```
+
+```ini
+# ~/.config/systemd/user/volume-backup.timer
+[Timer]
+OnCalendar=Sun 03:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now volume-backup.timer
+loginctl enable-linger    # so it also runs when you are not logged in
+```
+
+### Settings
 
 Set them as environment variables:
 
@@ -162,7 +218,7 @@ throwaway compose service called `rtest` (container `rtest_app`, volume `rtest_d
 ## Limitations
 
 - Rootless Podman only. Docker and rootful Podman are not supported.
-- The scripts are interactive; they are not meant to run from cron.
+- `VolumeRestore.sh` is interactive only: it always needs someone to confirm.
 - Images are not saved, only their names and IDs. A restore on a new server pulls or
   builds them again.
 - The service is stopped while its data is copied.

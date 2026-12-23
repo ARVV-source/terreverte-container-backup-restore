@@ -1267,6 +1267,126 @@ no_warning_if_it_cannot_write() {
     if [[ $(< "$TMP/backup.out") == *"also in use"* ]]; then echo "FAILED: warned about a stopped container"; exit 1; fi
 }
 
+# ---------- Options and unattended mode ----------
+
+# Runs VolumeBackup.sh with nobody to answer: leaves the output in $output and the code in $rc
+unattended() {
+    rc=0
+    output=$("$BACKUP" "$@" 2>&1 < /dev/null) || rc=$?
+    echo "$output"
+}
+
+options_reject_bad_usage() {
+    local output rc
+    unattended --yes
+    assert_equal 2 "$rc" "--yes without the rest"
+    contains "--host" "$output"
+    contains "--service" "$output"
+    contains "--to" "$output"
+    unattended --nothing
+    assert_equal 2 "$rc" "unknown option"
+    unattended --to
+    assert_equal 2 "$rc" "option without its value"
+    unattended --host --yes
+    assert_equal 2 "$rc" "another option instead of the value"
+    unattended --local --host user@server
+    assert_equal 2 "$rc" "--local and --host together"
+    unattended --all --service x
+    assert_equal 2 "$rc" "--all and --service together"
+    unattended --local --port 22
+    assert_equal 2 "$rc" "--port without --host"
+    unattended --host user@server --port 99999
+    assert_equal 2 "$rc" "port out of range"
+    unattended --host "user@-oProxyCommand=x"
+    assert_equal 2 "$rc" "host that ssh could take as an option"
+}
+
+backs_up_without_questions() {
+    local output rc
+    prepare_service
+    unattended --local --service rtest --to "$BACKUPS" --yes
+    assert_equal 0 "$rc" "exit code"
+    compgen -G "$BACKUPS/backup_*/rtest/MANIFEST.tsv"
+    assert_equal running "$(state)" "the service is back up"
+}
+
+backs_up_without_questions_over_ssh() {
+    local output rc
+    prepare_service
+    fake_ssh
+    unattended --host "$USER@localhost" --port 2222 --service rtest --to "$BACKUPS" --yes
+    assert_equal 0 "$rc" "exit code"
+    compgen -G "$BACKUPS/backup_*/rtest/MANIFEST.tsv"
+}
+
+# With nobody there, ssh must fail instead of waiting for a password
+unattended_ssh_does_not_ask() {
+    local output rc
+    mkdir -p "$TMP/bin"
+    printf '#!/bin/sh\necho "$@" >> "%s"\nexit 1\n' "$TMP/ssh.args" > "$TMP/bin/ssh"
+    chmod +x "$TMP/bin/ssh"
+    PATH=$TMP/bin:$PATH
+    unattended --host user@server --all --to "$TMP/b" --yes
+    assert_equal 1 "$rc" "connection failed"
+    contains "BatchMode=yes" "$(< "$TMP/ssh.args")"
+}
+
+unknown_service_is_rejected() {
+    local output rc
+    prepare_service
+    unattended --local --service rtest --service rtest_missing --to "$BACKUPS" --yes
+    assert_equal 2 "$rc" "exit code"
+    contains "rtest_missing" "$output"
+    [[ ! -e $BACKUPS ]] || { echo "FAILED: it started a backup"; exit 1; }
+}
+
+# Only what was not given as an option is asked
+options_skip_their_question() {
+    local output
+    prepare_service
+    output=$(printf '%s\ny\n' "$BACKUPS" | "$BACKUP" --local --service rtest --restart rtest 2>&1)
+    echo "$output"
+    contains "rtest restarted" "$output"
+    compgen -G "$BACKUPS/backup_*/rtest/MANIFEST.tsv"
+}
+
+# Answers no: with "yes" it would stop every container of this machine
+all_picks_every_service() {
+    local output
+    prepare_service
+    podman create --name rtest_extra docker.io/library/nginx:alpine > /dev/null
+    output=$(echo n | "$BACKUP" --local --all --to "$BACKUPS" 2>&1)
+    echo "$output"
+    grep -E '^They will be stopped.* rtest( |$)' <<< "$output"
+    grep -E '^They will be stopped.* rtest_extra( |$)' <<< "$output"
+    contains "Cancelled" "$output"
+}
+
+unattended_never_deletes() {
+    local output rc d
+    prepare_service
+    mkdir -p -- "$BACKUPS"
+    for d in 10 20 30 40; do backup_from_days_ago "$d" 0900 x > /dev/null; done
+    rc=0
+    output=$(echo delete | "$BACKUP" --local --service rtest --to "$BACKUPS" --yes 2>&1) || rc=$?
+    echo "$output"
+    assert_equal 0 "$rc" "exit code"
+    contains "old backups" "$output"
+    assert_equal 5 "$(compgen -G "$BACKUPS/backup_*" | wc -l)" "nothing was deleted"
+}
+
+unattended_stops_on_shared_data() {
+    local output rc
+    prepare_service
+    podman run -d --name rtest_extra -v rtest_data:/shared docker.io/library/nginx:alpine sleep 600 > /dev/null
+    unattended --local --service rtest --to "$BACKUPS" --yes
+    assert_equal 1 "$rc" "it does not go on"
+    contains "--allow-shared" "$output"
+    [[ ! -e $BACKUPS ]] || { echo "FAILED: it started a backup"; exit 1; }
+    unattended --local --service rtest --to "$BACKUPS" --yes --allow-shared
+    assert_equal 0 "$rc" "with --allow-shared it does"
+}
+
 clean() {
     [[ -n ${KEEP:-} ]] && { echo "Outputs in $TMP"; return; }
     rm -rf -- "$TMP"
@@ -1335,6 +1455,15 @@ run_test download_is_retried download_is_retried
 run_test failed_download_keeps_the_copy failed_download_keeps_the_copy
 run_test warns_about_shared_data warns_about_shared_data
 run_test no_warning_if_it_cannot_write no_warning_if_it_cannot_write
+run_test options_reject_bad_usage options_reject_bad_usage
+run_test backs_up_without_questions backs_up_without_questions
+run_test backs_up_without_questions_over_ssh backs_up_without_questions_over_ssh
+run_test unattended_ssh_does_not_ask unattended_ssh_does_not_ask
+run_test unknown_service_is_rejected unknown_service_is_rejected
+run_test options_skip_their_question options_skip_their_question
+run_test all_picks_every_service all_picks_every_service
+run_test unattended_never_deletes unattended_never_deletes
+run_test unattended_stops_on_shared_data unattended_stops_on_shared_data
 
 echo
 printf '%d passed, %d failed\n' "$passes" "$failures"

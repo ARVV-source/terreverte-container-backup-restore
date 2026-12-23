@@ -1,7 +1,19 @@
 #!/usr/bin/env bash
 # Backs up Podman services (compose, Quadlet or standalone containers): config and data.
-# It is interactive: it asks where the containers are (this machine or a server over
-# SSH), which services to back up and which folder to store the backup in.
+# It asks where the containers are (this machine or a server over SSH), which services to
+# back up and which folder to store the backup in. What is given as an option is not asked:
+#   --local                     the containers are on this machine
+#   --host user@server          the containers are on that server (over SSH)
+#   --port 22                   SSH port
+#   --all                       back up every service
+#   --service NAME              back up this service (can be repeated)
+#   --restart NAME              restart this service when done (can be repeated)
+#   --to FOLDER                 folder to store the backups in
+#   --yes                       ask nothing, for cron and systemd timers. It needs --local or
+#                               --host, --all or --service, and --to. Never deletes backups
+#   --allow-shared              with --yes, go on even if another running service can change
+#                               the data while it is copied
+# Settings, as environment variables:
 #   ZSTD_LEVEL=1..19            compression level (1 = fastest)
 #   COMPRESSION=while_copying   compress while copying (less disk, one pass less)
 #   COMPRESSION=afterwards      copy uncompressed and compress once the service is back up
@@ -15,6 +27,60 @@ if [[ ${1:-} == -h || ${1:-} == --help ]]; then
     sed -n '2,/^set -euo pipefail$/{/^#/!d;s/^# \{0,1\}//;p}' -- "$0"
     exit 0
 fi
+
+usage_error() {
+    echo "$*" >&2
+    echo "Run '$0 --help' to see the options" >&2
+    exit 2
+}
+
+use_ssh="" dest="" port="" path="" all=no yes=no allow_shared=no
+asked_services=() asked_restart=()
+while (( $# > 0 )); do
+    case $1 in
+        --host|--port|--service|--restart|--to)
+            if [[ -z ${2:-} || $2 == -* ]]; then usage_error "$1 needs a value"; fi
+            ;;&
+        --local)
+            if [[ $use_ssh == yes ]]; then usage_error "Use --local or --host, not both"; fi
+            use_ssh=no
+            ;;
+        --host)
+            if [[ -n $use_ssh ]]; then usage_error "Use --local or --host, only once"; fi
+            use_ssh=yes dest=$2
+            shift
+            ;;
+        --port)    port=$2; shift ;;
+        --service) asked_services+=("$2"); shift ;;
+        --restart) asked_restart+=("$2"); shift ;;
+        --to)      path=$2; shift ;;
+        --all)     all=yes ;;
+        --yes)     yes=yes ;;
+        --allow-shared) allow_shared=yes ;;
+        *) usage_error "Unknown option: $1" ;;
+    esac
+    shift
+done
+if [[ $all == yes ]] && (( ${#asked_services[@]} > 0 )); then
+    usage_error "Use --all or --service, not both"
+fi
+if [[ -n $port && $use_ssh != yes ]]; then usage_error "--port needs --host"; fi
+if [[ $yes == yes ]]; then
+    missing=()
+    if [[ -z $use_ssh ]]; then missing+=("--local or --host"); fi
+    if [[ $all == no ]] && (( ${#asked_services[@]} == 0 )); then missing+=("--all or --service"); fi
+    if [[ -z $path ]]; then missing+=("--to"); fi
+    if (( ${#missing[@]} > 0 )); then
+        printf -v missing_text '%s, ' "${missing[@]}"
+        usage_error "With --yes nothing is asked. Missing: ${missing_text%, }"
+    fi
+fi
+
+# Nothing starting with "-": ssh would take it as an option (some run commands)
+valid_host() { [[ $1 =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9.:-]*$ ]]; }
+valid_port() { [[ $1 =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
+if [[ -n $dest ]] && ! valid_host "$dest"; then usage_error "--host: expected user@server"; fi
+if [[ -n $port ]] && ! valid_port "$port"; then usage_error "--port: expected a number between 1 and 65535"; fi
 
 readonly ZSTD_LEVEL=${ZSTD_LEVEL:-1}
 readonly COMPRESSION=${COMPRESSION:-while_copying}
@@ -310,6 +376,23 @@ place='{{if eq .Type "volume"}}{{.Name}}{{else}}{{.Source}}{{end}}'
 line='{{or $project $name}}|{{$name}}|{{.Type}}|'$place'{{println}}'
 podman inspect "${list[@]}" --format "$names{{range .Mounts}}{{if .RW}}$line{{end}}{{end}}"
 EOF
+}
+
+# Checks the services given by name and leaves them in result, without repeats
+choose_by_name() {
+    local group
+    local -A seen=()
+    result=()
+    for group in "$@"; do
+        if [[ -z ${containers[$group]:-} ]]; then
+            echo "There is no service called '$group' on $dest" >&2
+            return 1
+        fi
+        if [[ -z ${seen[$group]:-} ]]; then
+            seen[$group]=1
+            result+=("$group")
+        fi
+    done
 }
 
 # Finds out if the data of the loaded service can be changed, while it is being copied, by a
@@ -651,6 +734,10 @@ offer_delete_old() {
         printf '%s\n' "$t" >&3
         raw "$t"
     done
+    if [[ $yes == yes ]]; then
+        info "Nothing was deleted: with --yes it never is"
+        return 0
+    fi
     # Whatever was typed while the backup was running does not count as an answer
     if [[ -t 0 ]]; then
         while read -r -t 0 _; do read -r _ || break; done
@@ -1080,34 +1167,36 @@ EOF
 
 # ---------- Questions ----------
 
-read -rp "Are the containers on another server (use SSH)? [Y/n]: " answer
-case ${answer,,} in
-    ""|y|yes) use_ssh=yes ;;
-    n|no)     use_ssh=no ;;
-    *)
-        echo "Answer y or n" >&2
-        exit 1
-        ;;
-esac
+if [[ -z $use_ssh ]]; then
+    read -rp "Are the containers on another server (use SSH)? [Y/n]: " answer
+    case ${answer,,} in
+        ""|y|yes) use_ssh=yes ;;
+        n|no)     use_ssh=no ;;
+        *)
+            echo "Answer y or n" >&2
+            exit 1
+            ;;
+    esac
+fi
 
 trap on_exit EXIT
 trap 'exit 130' INT TERM
 
 if [[ $use_ssh == yes ]]; then
-    read -rp "Enter the user and host as user@server: " dest
-
     if [[ -z $dest ]]; then
-        echo "Nothing was entered" >&2
-        exit 1
-    # Nothing starting with "-": ssh would take it as an option (some run commands)
-    elif [[ ! $dest =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9.:-]*$ ]]; then
-        echo "Wrong format (expected user@server)" >&2
-        exit 1
-    fi
+        read -rp "Enter the user and host as user@server: " dest
+        if [[ -z $dest ]]; then
+            echo "Nothing was entered" >&2
+            exit 1
+        elif ! valid_host "$dest"; then
+            echo "Wrong format (expected user@server)" >&2
+            exit 1
+        fi
 
-    read -rp "Press Enter for the default port [22] or type another one: " port
+        read -rp "Press Enter for the default port [22] or type another one: " port
+    fi
     port=${port:-22}
-    if [[ ! $port =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
+    if ! valid_port "$port"; then
         echo "The port must be a number between 1 and 65535" >&2
         exit 1
     fi
@@ -1121,6 +1210,8 @@ if [[ $use_ssh == yes ]]; then
               -o ControlMaster=auto -o "ControlPath=$ctl_dir/%C" -o ControlPersist=10m
               # A dead connection is noticed after 5 minutes instead of hanging forever
               -o ServerAliveInterval=30 -o ServerAliveCountMax=10)
+    # With nobody there, fail instead of waiting for a password (it needs a key)
+    if [[ $yes == yes ]]; then ssh_opts+=(-o BatchMode=yes); fi
 
     if ! ssh "${ssh_opts[@]}" "$dest" true; then
         echo "Connection failed" >&2
@@ -1160,6 +1251,9 @@ for row in "${rows[@]}"; do
     fi
 done
 
+by_name=no
+if [[ $all == yes ]] || (( ${#asked_services[@]} > 0 )); then by_name=yes; fi
+
 echo
 for i in "${!services[@]}"; do
     group=${services[i]}
@@ -1167,19 +1261,31 @@ for i in "${!services[@]}"; do
 done
 echo
 
-read -rp "Services to back up (e.g. 1 2 5 or 'all'): " answer
-choose "$answer" || exit 1
+if [[ $all == yes ]]; then
+    result=("${services[@]}")
+elif [[ $by_name == yes ]]; then
+    choose_by_name "${asked_services[@]}" || exit 2
+else
+    read -rp "Services to back up (e.g. 1 2 5 or 'all'): " answer
+    choose "$answer" || exit 1
+fi
 chosen=("${result[@]}")
 if (( ${#chosen[@]} == 0 )); then
     echo "No service was chosen" >&2
     exit 1
 fi
 
-read -rp "Restart any service when done? (e.g. 6, Enter for none): " answer
-choose "$answer" || exit 1
+if [[ $by_name == yes ]] || (( ${#asked_restart[@]} > 0 )); then
+    choose_by_name "${asked_restart[@]}" || exit 2
+else
+    read -rp "Restart any service when done? (e.g. 6, Enter for none): " answer
+    choose "$answer" || exit 1
+fi
 restart_at_end=("${result[@]}")
 
-read -rp "Folder to store the backups in (e.g. /media/disk/backups): " path
+if [[ -z $path ]]; then
+    read -rp "Folder to store the backups in (e.g. /media/disk/backups): " path
+fi
 if [[ -z $path ]]; then
     echo "No folder was given" >&2
     exit 1
@@ -1211,6 +1317,10 @@ if (( ${#shared_notes[@]} > 0 )); then
     printf '\n%sCareful: other services that keep running can change this data while it is copied:%s\n' "$c_yellow" "$c_end"
     printf '  %s\n' "${shared_notes[@]}"
     echo "If they write to it, stop them before going on or that copy may be inconsistent."
+    if [[ $yes == yes && $allow_shared == no ]]; then
+        echo "Nothing was backed up. To go on anyway, add --allow-shared" >&2
+        exit 1
+    fi
 fi
 
 echo
@@ -1219,10 +1329,12 @@ if (( ${#restart_at_end[@]} > 0 )); then
     echo "When done, these will be restarted: ${restart_at_end[*]}"
 fi
 echo "Destination: $folder"
-read -rp "Continue? [y/N]: " confirm
-if [[ ${confirm,,} != y ]]; then
-    echo "Cancelled."
-    exit 0
+if [[ $yes == no ]]; then
+    read -rp "Continue? [y/N]: " confirm
+    if [[ ${confirm,,} != y ]]; then
+        echo "Cancelled."
+        exit 0
+    fi
 fi
 
 # ---------- Backup ----------
