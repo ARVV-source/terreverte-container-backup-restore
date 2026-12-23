@@ -21,6 +21,14 @@ readonly COMPRESSION=${COMPRESSION:-while_copying}
 readonly KEEP_LAST=${KEEP_LAST:-3}
 # Tries for each download and seconds between them (the wait is shorter in the tests)
 readonly DOWNLOAD_TRIES=3 RETRY_WAIT=${RETRY_WAIT:-15}
+if [[ ! $ZSTD_LEVEL =~ ^([1-9]|1[0-9])$ ]]; then
+    echo "ZSTD_LEVEL must be a number from 1 to 19" >&2
+    exit 1
+fi
+if [[ $COMPRESSION != while_copying && $COMPRESSION != afterwards ]]; then
+    echo "COMPRESSION must be 'while_copying' or 'afterwards'" >&2
+    exit 1
+fi
 if [[ ! $KEEP_LAST =~ ^[1-9][0-9]{0,2}$ ]]; then
     echo "KEEP_LAST must be a number, 1 or higher (got '$KEEP_LAST')" >&2
     exit 1
@@ -87,10 +95,10 @@ message() {
 }
 
 info()    { message 3 "" " " "$*"; }
-success()   { message 3 "$c_green" "✓" "$*"; }
-warn()   { message 4 "$c_yellow" "!" "$*"; }
+success() { message 3 "$c_green" "✓" "$*"; }
+warn()    { message 4 "$c_yellow" "!" "$*"; }
 error()   { message 4 "$c_red" "✗" "$*"; }
-detail() { to_log "  $*"; }
+detail()  { to_log "  $*"; }
 
 title() {
     printf '%s\n%s▸ %s%s\n' "$erase" "$c_bold" "$*" "$c_end" >&3
@@ -138,11 +146,10 @@ route() {
         fi
         IFS=$'\t' read -r ev a b c d <<< "${line#@@}"
         case $ev in
-            INFO)  info "$a" ;;
-            DET)   detail "  $a" ;;
+            INFO) info "$a" ;;
+            DET)  detail "  $a" ;;
             WARN) warn "$a" ;;
-            ERROR) error "$a" ;;
-            CRITICAL) error "$a" ;;
+            ERROR|CRITICAL) error "$a" ;;
             ITEM)
                 count=$(( count + 1 ))
                 detail "$(printf '%-7s %7s  %s  →  %s' "$b" "$(hsize "$a")" "$d" "$c")"
@@ -264,13 +271,13 @@ EOF
 
     while read -r key value; do
         case $key in
-            type)     type=$value ;;
-            dir)      dir=$value ;;
-            files) files=$value ;;
+            type)   type=$value ;;
+            dir)    dir=$value ;;
+            files)  files=$value ;;
             unit)   unit=$value ;;
-            source)   source=$value ;;
-            volume)   volumes+=("$value") ;;
-            bind)     binds+=("$value") ;;
+            source) source=$value ;;
+            volume) volumes+=("$value") ;;
+            bind)   binds+=("$value") ;;
         esac
     done <<< "$inventory"
 
@@ -289,6 +296,20 @@ EOF
             *) binds_to_copy+=("$b") ;;
         esac
     done
+}
+
+# What the running containers can write to, one per line: "service|container|type|volume or path"
+list_writable_mounts() {
+    on_server bash -s <<'EOF'
+set -euo pipefail
+running=$(podman ps --format '{{.Names}}')
+[[ -n $running ]] || exit 0
+mapfile -t list <<< "$running"
+names='{{$name := .Name}}{{$project := index .Config.Labels "com.docker.compose.project"}}'
+place='{{if eq .Type "volume"}}{{.Name}}{{else}}{{.Source}}{{end}}'
+line='{{or $project $name}}|{{$name}}|{{.Type}}|'$place'{{println}}'
+podman inspect "${list[@]}" --format "$names{{range .Mounts}}{{if .RW}}$line{{end}}{{end}}"
+EOF
 }
 
 # Finds out if the data of the loaded service can be changed, while it is being copied, by a
@@ -653,23 +674,26 @@ offer_delete_old() {
 
 # ---------- Cleanup ----------
 
+# The service was already stopped to make the copies that could not be downloaded: they stay
+# on the server until they are fetched. Everything else in the temporary folder is deleted.
+keep_on_server() {
+    local g others=""
+    for g in "${kept_on_server[@]}"; do
+        others+=" ! -name $(printf '%q' "$g")"
+        warn "$g: its copy is still on the server. To fetch it by hand:"
+        info "  rsync -rt --partial -e 'ssh -p $port' $dest:$remote_tmp/$g $(printf '%q' "$folder")/"
+    done
+    info "Check it there with 'sha256sum -c SHA256SUMS' and then delete it on the server"
+    info "(it takes up space and is not encrypted):"
+    info "  ssh -p $port $dest rm -rf -- $remote_tmp"
+    on_server "find $(printf '%q' "$remote_tmp") -mindepth 1 -maxdepth 1$others -exec rm -rf -- {} +" \
+        || warn "Could not delete the rest of $remote_tmp on the server"
+}
+
 clean_remote() {
     [[ -n $remote_tmp ]] || return 0
-    local g keep=""
     if (( ${#kept_on_server[@]} > 0 )); then
-        # The service was already stopped to make these copies: they stay until they are fetched
-        for g in "${kept_on_server[@]}"; do
-            keep+=" ! -name $(printf '%q' "$g")"
-            warn "$g: its copy is still on the server, in $remote_tmp/$g"
-        done
-        info "To fetch it by hand (and check it there with: sha256sum -c SHA256SUMS):"
-        for g in "${kept_on_server[@]}"; do
-            info "  rsync -rt --partial -e 'ssh -p $port' $dest:$remote_tmp/$g $(printf '%q' "$folder")/"
-        done
-        info "Then delete it on the server: it takes up space and is not encrypted"
-        info "  ssh -p $port $dest rm -rf -- $remote_tmp"
-        on_server "find $(printf '%q' "$remote_tmp") -mindepth 1 -maxdepth 1$keep -exec rm -rf -- {} +" \
-            || warn "Could not delete the rest of $remote_tmp on the server"
+        keep_on_server
         return 0
     fi
     on_server "rm -rf -- $(printf '%q' "$remote_tmp")" \
@@ -728,9 +752,9 @@ main() {
     shift 10
     local items=("$@")
 
-    event()    { local IFS=$'\t'; printf '@@%s\n' "$*" >&6 || true; }
+    event()  { local IFS=$'\t'; printf '@@%s\n' "$*" >&6 || true; }
     result() { printf '%s %s\n' "$1" "$2" >&5 || true; }
-    now()     { local us=${EPOCHREALTIME:-}; us=${us/[.,]/}; [[ -n $us ]] || us=$(date +%s%6N); printf -v "$1" '%d' $(( us / 1000 )); }
+    now()    { local us=${EPOCHREALTIME:-}; us=${us/[.,]/}; [[ -n $us ]] || us=$(date +%s%6N); printf -v "$1" '%d' $(( us / 1000 )); }
     trap 'event ERROR "«$BASH_COMMAND» failed (code $?)"' ERR
 
     compose_args=(-p "$group")
@@ -768,10 +792,10 @@ main() {
         local -a wrap=()
         if [[ $1 != stop ]]; then wrap=("${own_scope[@]}"); fi
         case $type in
-            compose) (cd -- "$dir" && "${wrap[@]}" podman-compose "${compose_args[@]}" "$1") ;;
-            quadlet) systemctl --user "$1" "$unit" ;;
-            standalone)  "${wrap[@]}" podman "$1" "$group" ;;
-            *)       echo "unknown service type '$type'"; return 1 ;;
+            compose)    (cd -- "$dir" && "${wrap[@]}" podman-compose "${compose_args[@]}" "$1") ;;
+            quadlet)    systemctl --user "$1" "$unit" ;;
+            standalone) "${wrap[@]}" podman "$1" "$group" ;;
+            *)          echo "unknown service type '$type'"; return 1 ;;
         esac 5>&- 6>&- 9>&- 2>&1 | sed -u $'s/^/@@DET\t/' >&2
     }
 
@@ -1056,15 +1080,6 @@ EOF
 
 # ---------- Questions ----------
 
-if [[ ! $ZSTD_LEVEL =~ ^([1-9]|1[0-9])$ ]]; then
-    echo "ZSTD_LEVEL must be a number from 1 to 19" >&2
-    exit 1
-fi
-if [[ $COMPRESSION != while_copying && $COMPRESSION != afterwards ]]; then
-    echo "COMPRESSION must be 'while_copying' or 'afterwards'" >&2
-    exit 1
-fi
-
 read -rp "Are the containers on another server (use SSH)? [Y/n]: " answer
 case ${answer,,} in
     ""|y|yes) use_ssh=yes ;;
@@ -1178,15 +1193,7 @@ fi
 
 echo
 echo "Checking services..."
-# What the running containers can write to: "service|container|type|volume or path"
-writable_mounts=$(on_server bash -s <<'EOF'
-set -euo pipefail
-names=$(podman ps --format '{{.Names}}')
-[[ -n $names ]] || exit 0
-mapfile -t list <<< "$names"
-podman inspect "${list[@]}" --format '{{$n := .Name}}{{$g := index .Config.Labels "com.docker.compose.project"}}{{range .Mounts}}{{if .RW}}{{or $g $n}}|{{$n}}|{{.Type}}|{{if eq .Type "volume"}}{{.Name}}{{else}}{{.Source}}{{end}}{{println}}{{end}}{{end}}'
-EOF
-) || echo "Could not check if other services use the same data" >&2
+writable_mounts=$(list_writable_mounts) || echo "Could not check if other services use the same data" >&2
 for group in "${chosen[@]}"; do
     if ! inventory "$group"; then
         echo "Could not check $group on $dest" >&2
@@ -1266,7 +1273,7 @@ while read -r key value; do
     case $key in
         tmp)    srv_tmp=$value ;;
         fs)     srv_fs=$value ;;
-        free)  srv_free=$value ;;
+        free)   srv_free=$value ;;
         host)   srv_host=$value ;;
         podman) srv_podman=$value ;;
         kernel) srv_kernel=$value ;;

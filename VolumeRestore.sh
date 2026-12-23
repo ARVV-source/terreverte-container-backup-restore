@@ -78,10 +78,10 @@ message() {
 }
 
 info()    { message 3 "" " " "$*"; }
-success()   { message 3 "$c_green" "✓" "$*"; }
-warn()   { message 4 "$c_yellow" "!" "$*"; }
+success() { message 3 "$c_green" "✓" "$*"; }
+warn()    { message 4 "$c_yellow" "!" "$*"; }
 error()   { message 4 "$c_red" "✗" "$*"; }
-detail() { to_log "  $*"; }
+detail()  { to_log "  $*"; }
 
 title() {
     printf '%s\n%s▸ %s%s\n' "$erase" "$c_bold" "$*" "$c_end" >&3
@@ -504,10 +504,10 @@ route() {
         fi
         IFS=$'\t' read -r ev a b c <<< "${line#@@}"
         case $ev in
-            INFO)          info "$a" ;;
-            DET)           detail "  $a" ;;
-            WARN)         warn "$a" ;;
-            ERROR|CRITICAL) error "$a" ;;
+            INFO)            info "$a" ;;
+            DET)             detail "  $a" ;;
+            WARN)            warn "$a" ;;
+            ERROR|CRITICAL)  error "$a" ;;
             STOPPED)         message 3 "$c_yellow" "■" "Stopped; restoring..." ;;
             ALREADY_STOPPED) message 3 "$c_yellow" "■" "It was stopped" ;;
             EXTRACTING)
@@ -520,9 +520,9 @@ route() {
                 clear_line
                 detail "  extracted in $(duration "$a") ($(speed "$total" "$a"))"
                 ;;
-            STARTED)       message 3 "$c_green" "▶" "Started · it was down for $(duration "$a")" ;;
-            REVERTING)     warn "Putting $a back the way it was" ;;
-            *)             detail "server: $line" ;;
+            STARTED)         message 3 "$c_green" "▶" "Started · it was down for $(duration "$a")" ;;
+            REVERTING)       warn "Putting $a back the way it was" ;;
+            *)               detail "server: $line" ;;
         esac
     done
 }
@@ -583,9 +583,9 @@ main() {
     items=("$@")
     lock=${XDG_RUNTIME_DIR:-/tmp}/backup-podman-$group.lock
 
-    event()    { local IFS=$'\t'; printf '@@%s\n' "$*" >&6 || true; }
+    event()  { local IFS=$'\t'; printf '@@%s\n' "$*" >&6 || true; }
     result() { printf '%s %s\n' "$1" "$2" >&5 || true; }
-    now()     { local us=${EPOCHREALTIME:-}; us=${us/[.,]/}; [[ -n $us ]] || us=$(date +%s%6N); printf -v "$1" '%d' $(( us / 1000 )); }
+    now()    { local us=${EPOCHREALTIME:-}; us=${us/[.,]/}; [[ -n $us ]] || us=$(date +%s%6N); printf -v "$1" '%d' $(( us / 1000 )); }
     trap 'event ERROR "«$BASH_COMMAND» failed (code $?)"' ERR
 
     running() {
